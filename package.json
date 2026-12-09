@@ -1,0 +1,26 @@
+{
+  "name": "verify",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "register-commands": "tsx scripts/register-commands.ts",
+    "db:migrate:local": "wrangler d1 migrations apply verify-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply verify-db --remote"
+  },
+  "dependencies": {
+    "hono": "^4.7.4"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250409.0",
+    "@types/node": "^22.14.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1",
+    "wrangler": "^4.10.0"
+  }
+}
