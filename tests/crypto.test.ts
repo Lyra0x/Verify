@@ -108,6 +108,43 @@ describe('HMAC tokens', () => {
     await expect(verifySignedToken(token, 'secret-a')).resolves.toBe('user:1234');
   });
 
+  it('produces HMAC-SHA256 signatures accepted by crypto.subtle.verify', async () => {
+    const token = await signToken('user:1234', 'secret-a');
+    const [payloadPart = '', signaturePart = ''] = token.split('.');
+    const decode = (value: string): Uint8Array<ArrayBuffer> => {
+      const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+      const binary = atob(padded);
+      const out = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+      return out;
+    };
+    const payload = decode(payloadPart);
+    const signature = decode(signaturePart);
+    const key = await crypto.subtle.importKey(
+      'raw',
+      encoder.encode('secret-a'),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['verify'],
+    );
+
+    await expect(crypto.subtle.verify('HMAC', key, signature, payload)).resolves.toBe(true);
+    await expect(
+      crypto.subtle.verify('HMAC', key, signature, encoder.encode('user:9999')),
+    ).resolves.toBe(false);
+  });
+
+  it('verifies a valid token, rejects a tampered signature, and a wrong secret', async () => {
+    const token = await signToken('user:1234', 'secret-a');
+    await expect(verifySignedToken(token, 'secret-a')).resolves.toBe('user:1234');
+
+    const [payload, signature] = token.split('.');
+    const flipped = `${signature?.[0] === 'A' ? 'B' : 'A'}${signature?.slice(1)}`;
+    await expect(verifySignedToken(`${payload}.${flipped}`, 'secret-a')).resolves.toBeNull();
+    await expect(verifySignedToken(token, 'secret-b')).resolves.toBeNull();
+  });
+
   it('rejects a wrong secret and tampered tokens', async () => {
     const token = await signToken('user:1234', 'secret-a');
     await expect(verifySignedToken(token, 'secret-b')).resolves.toBeNull();
@@ -174,6 +211,10 @@ describe('normalizeEmail', () => {
     expect(normalizeEmail('user+alias@example.org')).toBe('user@example.org');
   });
 
+  it('keeps a leading +tag local part instead of collapsing it', () => {
+    expect(normalizeEmail('+tag@example.com')).toBe('+tag@example.com');
+  });
+
   it('is tolerant of invalid input', () => {
     expect(normalizeEmail('no-at-sign')).toBe('no-at-sign');
     expect(normalizeEmail('@example.com')).toBe('@example.com');
@@ -224,6 +265,17 @@ describe('getIpPrefix24', () => {
     );
     expect(getIpPrefix24('2001:db8:abcd:1234::1')).toBe('2001:db8:abcd:1234::/64');
     expect(getIpPrefix24('fe80::1%eth0')).toBe('fe80:0:0:0::/64');
+  });
+
+  it('expands `::` and normalizes hextets before masking', () => {
+    expect(getIpPrefix24('2001::1:2:3:4')).toBe('2001:0:0:0::/64');
+    expect(getIpPrefix24('::1')).toBe('0:0:0:0::/64');
+    expect(getIpPrefix24('2001:0DB8:0000:0001::5')).toBe('2001:db8:0:1::/64');
+  });
+
+  it('maps IPv4-mapped IPv6 addresses back to the IPv4 /24', () => {
+    expect(getIpPrefix24('::ffff:203.0.113.55')).toBe('203.0.113.0/24');
+    expect(getIpPrefix24('0:0:0:0:0:ffff:203.0.113.55')).toBe('203.0.113.0/24');
   });
 
   it('returns an empty string for empty input', () => {

@@ -48,15 +48,6 @@ function base64UrlToBytes(value: string): Uint8Array<ArrayBuffer> | null {
   }
 }
 
-function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= (a[i] as number) ^ (b[i] as number);
-  }
-  return diff === 0;
-}
-
 /**
  * Verify a Discord HTTP interaction signature (Ed25519 over `${timestamp}${body}`).
  * Returns false for any malformed hex, wrong key length, or crypto error.
@@ -110,7 +101,9 @@ export async function signToken(payload: string, secret: string): Promise<string
   return `${bytesToBase64Url(payloadBytes)}.${bytesToBase64Url(new Uint8Array(signature))}`;
 }
 
-/** Verify a token produced by {@link signToken}; returns the payload or null. */
+/**
+ * Verify a token produced by {@link signToken}; returns the payload or null.
+ */
 export async function verifySignedToken(token: string, secret: string): Promise<string | null> {
   try {
     if (typeof token !== 'string') return null;
@@ -123,8 +116,8 @@ export async function verifySignedToken(token: string, secret: string): Promise<
     if (!payloadBytes || !signatureBytes) return null;
 
     const key = await hmacKey(secret);
-    const expected = new Uint8Array(await crypto.subtle.sign('HMAC', key, payloadBytes));
-    if (!timingSafeEqual(expected, signatureBytes)) return null;
+    const valid = await crypto.subtle.verify('HMAC', key, signatureBytes, payloadBytes);
+    if (!valid) return null;
 
     return new TextDecoder().decode(payloadBytes);
   } catch {
@@ -181,7 +174,7 @@ export function normalizeEmail(email: string): string {
   let local = trimmed.slice(0, at);
 
   const plus = local.indexOf('+');
-  if (plus >= 0) local = local.slice(0, plus);
+  if (plus > 0) local = local.slice(0, plus);
 
   if (rawDomain === 'gmail.com' || rawDomain === 'googlemail.com') {
     local = local.replace(/\./g, '');
@@ -214,26 +207,75 @@ export function getAccountAgeDays(snowflake: string, nowMs?: number): number {
   return (now - getSnowflakeCreatedAt(snowflake)) / 86_400_000;
 }
 
+function normalizeHextet(hextet: string): string {
+  return Number.parseInt(hextet, 16).toString(16);
+}
+
+/** Expand an IPv6 address into eight hextets; null when malformed. */
+function expandIpv6(value: string): string[] | null {
+  const parts = value.split('::');
+  if (parts.length > 2) return null;
+
+  const parse = (segment: string | undefined): string[] =>
+    !segment ? [] : segment.split(':');
+  const head = parse(parts[0]);
+  const tail = parts.length === 2 ? parse(parts[1]) : [];
+
+  const isHextet = (hextet: string): boolean => /^[0-9a-fA-F]{1,4}$/.test(hextet);
+  if (![...head, ...tail].every(isHextet)) return null;
+
+  if (parts.length === 2) {
+    const missing = 8 - head.length - tail.length;
+    if (missing < 0) return null;
+    return [...head, ...Array<string>(missing).fill('0'), ...tail];
+  }
+
+  return head.length === 8 ? head : null;
+}
+
 /**
  * Best-effort network prefix for an IP address.
  * IPv4 -> `a.b.c.0/24`; IPv6 -> first four groups + `::/64`.
+ * IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) resolve to the IPv4 /24.
  */
 export function getIpPrefix24(ip: string): string {
   const value = (ip ?? '').trim();
   if (value === '') return '';
 
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(value);
+  const withoutZone = (value.split('%')[0] ?? '').trim();
+  if (withoutZone === '') return '';
+
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(withoutZone);
   if (ipv4) {
     const [, a, b, c] = ipv4;
     return `${a}.${b}.${c}.0/24`;
   }
 
-  const withoutZone = value.split('%')[0] ?? value;
-  const head: string[] = [];
-  for (const part of withoutZone.split(':')) {
-    if (part === '' || head.length === 4) break;
-    head.push(part);
+  // Convert an embedded dotted-quad tail (IPv4-mapped IPv6) into two hextets.
+  let candidate = withoutZone;
+  const dotted = /^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(withoutZone);
+  if (dotted) {
+    const [, prefix, a, b, c, d] = dotted;
+    const octets = [a, b, c, d].map((octet) => Number(octet));
+    if (octets.some((octet) => octet > 255)) return '';
+    const [first, second, third, fourth] = octets as [number, number, number, number];
+    const high = ((first << 8) | second).toString(16);
+    const low = ((third << 8) | fourth).toString(16);
+    candidate = `${prefix}${high}:${low}`;
   }
-  while (head.length < 4) head.push('0');
-  return `${head.join(':')}::/64`;
+
+  const hextets = expandIpv6(candidate);
+  if (!hextets) return '';
+
+  const mapped =
+    hextets.slice(0, 5).every((hextet) => Number.parseInt(hextet, 16) === 0) &&
+    Number.parseInt(hextets[5] as string, 16) === 0xffff;
+  if (mapped) {
+    const high = Number.parseInt(hextets[6] as string, 16);
+    const low = Number.parseInt(hextets[7] as string, 16);
+    const octets = [high >> 8, high & 0xff, low >> 8, low & 0xff];
+    return `${octets[0]}.${octets[1]}.${octets[2]}.0/24`;
+  }
+
+  return `${hextets.slice(0, 4).map(normalizeHextet).join(':')}::/64`;
 }

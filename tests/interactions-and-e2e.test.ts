@@ -11,6 +11,7 @@ import {
   makeEnv,
   makePayload,
   seedGuildConfig,
+  seedFingerprint,
   seedUser,
   TEST_GUILD_ID,
   TEST_USER_ID,
@@ -277,6 +278,7 @@ describe('POST /interactions', () => {
 
   it('handles /blacklist-guild add and list', async () => {
     const ctx = createContext();
+    ctx.env.BOT_OWNER_IDS = '999999999999999999';
 
     const addResponse = await signedRequest(
       ctx.app,
@@ -310,6 +312,7 @@ describe('POST /interactions', () => {
 
   it('validates and stores whitelisted email domains', async () => {
     const ctx = createContext();
+    ctx.env.BOT_OWNER_IDS = '999999999999999999';
 
     const invalid = await signedRequest(
       ctx.app,
@@ -344,6 +347,11 @@ describe('POST /interactions', () => {
       discordId: '123123123123123123',
       username: 'suspicious',
       normalizedEmail: 'shared@gmail.com',
+    });
+    await seedFingerprint(ctx.env, {
+      discordId: '123123123123123123',
+      personId,
+      guildId: TEST_GUILD_ID,
     });
 
     const response = await signedRequest(

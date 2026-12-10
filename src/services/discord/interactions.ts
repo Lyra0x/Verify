@@ -40,6 +40,10 @@ const EMBED_COLOR_SUCCESS = 0x57f287;
 const EMBED_COLOR_DANGER = 0xed4245;
 
 const MAX_FIELD_LENGTH = 1000;
+const CHUNK_SIZE = 50;
+
+const GLOBAL_COMMAND_DENIED_MESSAGE =
+  'You are not authorized to use this command. Only a bot owner or an administrator in the configured admin server may use it.';
 
 interface DiscordInteractionUser {
   id: string;
@@ -150,6 +154,58 @@ function getSubcommand(
   options: DiscordInteractionOption[] | undefined,
 ): DiscordInteractionOption | undefined {
   return options?.find((option) => option.type === 1 || option.type === 2);
+}
+
+/** True when `userId` is listed in the comma-separated `BOT_OWNER_IDS` env var. */
+function isBotOwner(env: Env, userId: string): boolean {
+  const raw = env.BOT_OWNER_IDS ?? '';
+  return raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
+    .includes(userId);
+}
+
+function isAdminGuild(env: Env, guildId: string): boolean {
+  return typeof env.ADMIN_GUILD_ID === 'string' && env.ADMIN_GUILD_ID.length > 0
+    ? guildId === env.ADMIN_GUILD_ID
+    : false;
+}
+
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+/**
+ * Discord IDs among `discordIds` that have a fingerprint or verification log
+ * row scoped to `guildId`.
+ */
+async function getGuildScopedDiscordIds(
+  db: D1Database,
+  guildId: string,
+  discordIds: string[],
+): Promise<Set<string>> {
+  const scoped = new Set<string>();
+  const unique = [...new Set(discordIds.filter((id) => id.length > 0))];
+
+  for (const chunk of chunkArray(unique, CHUNK_SIZE)) {
+    const placeholders = chunk.map(() => '?').join(', ');
+    for (const table of ['fingerprint_records', 'verification_logs'] as const) {
+      const rows = await db
+        .prepare(
+          `SELECT DISTINCT discord_id FROM ${table} WHERE guild_id = ? AND discord_id IN (${placeholders})`,
+        )
+        .bind(guildId, ...chunk)
+        .all<{ discord_id: string }>();
+      for (const row of rows.results ?? []) scoped.add(row.discord_id);
+    }
+  }
+
+  return scoped;
 }
 
 function hasAdministrativePermission(member: DiscordInteractionMember | undefined): boolean {
@@ -272,6 +328,8 @@ async function handleSetupVerify(
 async function handleAltCheck(
   env: Env,
   interaction: DiscordInteraction,
+  guildId: string,
+  privileged: boolean,
 ): Promise<Response> {
   const userId = getStringOption(interaction.data?.options, 'user');
   if (!userId) return ephemeralReply('Missing required option: `user`.');
@@ -281,28 +339,53 @@ async function handleAltCheck(
     .first<UserRow>();
 
   if (!user) {
-    return ephemeralReply(`No verification record found for <@${userId}>.`);
+    return ephemeralReply(
+      privileged
+        ? `No verification record found for <@${userId}>.`
+        : `No verification record found for <@${userId}> in this server.`,
+    );
   }
 
   const { root, users } = await getClusterMembers(env.DB, user.person_id);
+  const clusterUsers: UserRow[] = users.length > 0 ? users : [user];
 
-  let latest = await env.DB.prepare(
-    'SELECT * FROM fingerprint_records WHERE person_id = ? ORDER BY created_at DESC LIMIT 1',
-  )
-    .bind(user.person_id)
+  // Guild-scoped callers may only inspect identities that were seen in this
+  // guild, and must not see accounts verified solely in other guilds.
+  let scopedDiscordIds: Set<string> | null = null;
+  if (!privileged) {
+    scopedDiscordIds = await getGuildScopedDiscordIds(
+      env.DB,
+      guildId,
+      clusterUsers.map((member) => member.discord_id),
+    );
+    if (scopedDiscordIds.size === 0) {
+      return ephemeralReply(`No verification record found for <@${userId}> in this server.`);
+    }
+  }
+
+  const latestQuery = privileged
+    ? 'SELECT * FROM fingerprint_records WHERE person_id = ? ORDER BY created_at DESC LIMIT 1'
+    : 'SELECT * FROM fingerprint_records WHERE person_id = ? AND guild_id = ? ORDER BY created_at DESC LIMIT 1';
+  let latest = await env.DB.prepare(latestQuery)
+    .bind(...(privileged ? [user.person_id] : [user.person_id, guildId]))
     .first<FingerprintRecordRow>();
 
   if (!latest) {
-    latest = await env.DB.prepare(
-      'SELECT * FROM fingerprint_records WHERE discord_id = ? ORDER BY created_at DESC LIMIT 1',
-    )
-      .bind(userId)
+    const latestByDiscordQuery = privileged
+      ? 'SELECT * FROM fingerprint_records WHERE discord_id = ? ORDER BY created_at DESC LIMIT 1'
+      : 'SELECT * FROM fingerprint_records WHERE discord_id = ? AND guild_id = ? ORDER BY created_at DESC LIMIT 1';
+    latest = await env.DB.prepare(latestByDiscordQuery)
+      .bind(...(privileged ? [userId] : [userId, guildId]))
       .first<FingerprintRecordRow>();
   }
 
+  const visibleUsers = scopedDiscordIds
+    ? clusterUsers.filter((member) => scopedDiscordIds?.has(member.discord_id))
+    : clusterUsers;
+
   const linkedIds =
-    users.length > 0
-      ? users
+    visibleUsers.length > 0
+      ? visibleUsers
           .map((member: UserRow) => `<@${member.discord_id}> \`${member.discord_id}\` (${member.username})`)
           .join('\n')
       : `<@${user.discord_id}> \`${user.discord_id}\``;
@@ -328,11 +411,11 @@ async function handleAltCheck(
       },
       {
         name: 'Normalized email',
-        value: truncate(user.normalized_email ?? 'none'),
+        value: privileged ? truncate(user.normalized_email ?? 'none') : 'restricted',
         inline: true,
       },
       {
-        name: `Linked accounts (${users.length})`,
+        name: `Linked accounts (${visibleUsers.length})`,
         value: truncate(linkedIds),
       },
       {
@@ -428,6 +511,7 @@ async function handleBlacklistGuild(
               })`,
           )
           .join('\n'),
+        4000,
       ),
     };
     return ephemeralReply('', [embed]);
@@ -496,7 +580,10 @@ async function handleWhitelistDomain(
     const embed: DiscordEmbed = {
       title: `Whitelisted email domains (${entries.length})`,
       color: EMBED_COLOR_SUCCESS,
-      description: truncate(entries.map((row) => `\`${row.domain}\``).join('\n')),
+      description: truncate(
+        entries.map((row) => `\`${row.domain}\``).join('\n'),
+        4000,
+      ),
     };
     return ephemeralReply('', [embed]);
   }
@@ -535,6 +622,8 @@ async function handleManualApprove(
      VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?)
      ON CONFLICT(discord_id) DO UPDATE SET
        person_id = excluded.person_id,
+       username = excluded.username,
+       has_default_avatar = excluded.has_default_avatar,
        is_verified = 1,
        is_manually_approved = 1,
        updated_at = excluded.updated_at`,
@@ -641,7 +730,23 @@ async function handleApplicationCommand(
     return ephemeralReply('This command can only be used inside a server.');
   }
 
-  if (!hasAdministrativePermission(interaction.member)) {
+  const userId = interactionUserId(interaction);
+  const botOwner = isBotOwner(env, userId);
+  const adminGuild = isAdminGuild(env, guildId);
+  const elevated = botOwner || adminGuild;
+  const isGlobalCommand = name === 'blacklist-guild' || name === 'whitelist-domain';
+
+  if (isGlobalCommand) {
+    // Global commands: bot owners, or administrators of the configured admin guild.
+    const authorized =
+      botOwner || (adminGuild && hasAdministrativePermission(interaction.member));
+    if (!authorized) {
+      return ephemeralReply(GLOBAL_COMMAND_DENIED_MESSAGE);
+    }
+  } else if (
+    !(name === 'alt-check' && elevated) &&
+    !hasAdministrativePermission(interaction.member)
+  ) {
     return ephemeralReply(
       'You need the **Administrator** or **Manage Server** permission to use this command.',
     );
@@ -651,7 +756,7 @@ async function handleApplicationCommand(
     case 'setup-verify':
       return handleSetupVerify(env, interaction, guildId);
     case 'alt-check':
-      return handleAltCheck(env, interaction);
+      return handleAltCheck(env, interaction, guildId, elevated);
     case 'blacklist-guild':
       return handleBlacklistGuild(env, interaction);
     case 'whitelist-domain':

@@ -76,14 +76,16 @@ export const COMMAND_TYPE = {
   MESSAGE: 3,
 } as const;
 
-const ADMINISTRATOR_PERMISSION = '8';
+/** Administrator (0x8) | Manage Server (0x20), matching the runtime gate. */
+const MODERATOR_PERMISSION = String(0x8 | 0x20);
 
 export const DISCORD_COMMANDS: DiscordSlashCommandDef[] = [
   {
     name: 'setup-verify',
     description: 'Configure the verification panel, verified role, and mod-log channel.',
     type: COMMAND_TYPE.CHAT_INPUT,
-    default_member_permissions: ADMINISTRATOR_PERMISSION,
+    default_member_permissions: MODERATOR_PERMISSION,
+    dm_permission: false,
     options: [
       {
         name: 'channel',
@@ -109,7 +111,8 @@ export const DISCORD_COMMANDS: DiscordSlashCommandDef[] = [
     name: 'alt-check',
     description: 'Inspect a user and their linked identity cluster.',
     type: COMMAND_TYPE.CHAT_INPUT,
-    default_member_permissions: ADMINISTRATOR_PERMISSION,
+    default_member_permissions: MODERATOR_PERMISSION,
+    dm_permission: false,
     options: [
       {
         name: 'user',
@@ -123,7 +126,8 @@ export const DISCORD_COMMANDS: DiscordSlashCommandDef[] = [
     name: 'blacklist-guild',
     description: 'Manage guilds whose members may not verify here.',
     type: COMMAND_TYPE.CHAT_INPUT,
-    default_member_permissions: ADMINISTRATOR_PERMISSION,
+    default_member_permissions: MODERATOR_PERMISSION,
+    dm_permission: false,
     options: [
       {
         name: 'add',
@@ -168,7 +172,8 @@ export const DISCORD_COMMANDS: DiscordSlashCommandDef[] = [
     name: 'whitelist-domain',
     description: 'Manage email domains accepted during verification.',
     type: COMMAND_TYPE.CHAT_INPUT,
-    default_member_permissions: ADMINISTRATOR_PERMISSION,
+    default_member_permissions: MODERATOR_PERMISSION,
+    dm_permission: false,
     options: [
       {
         name: 'add',
@@ -207,7 +212,8 @@ export const DISCORD_COMMANDS: DiscordSlashCommandDef[] = [
     name: 'manual-approve',
     description: 'Manually verify a user and optionally lift a cluster ban.',
     type: COMMAND_TYPE.CHAT_INPUT,
-    default_member_permissions: ADMINISTRATOR_PERMISSION,
+    default_member_permissions: MODERATOR_PERMISSION,
+    dm_permission: false,
     options: [
       {
         name: 'user',
@@ -359,7 +365,10 @@ export async function registerCommands(
   }
 
   if (!res.ok) {
-    const detail = typeof parsed === 'string' && parsed ? parsed : `HTTP ${res.status}`;
+    const detail =
+      typeof parsed === 'string'
+        ? parsed || `HTTP ${res.status}`
+        : JSON.stringify(parsed);
     throw new Error(`Failed to register Discord commands (${res.status}): ${detail}`);
   }
 
