@@ -123,9 +123,15 @@ async function loginAndCallback(
   const state = options.stateOverride ?? authorizeUrl.searchParams.get('state') ?? '';
   expect(state).not.toBe('');
 
+  // The login CSRF cookie must echo the state the browser started with.
+  const loginCookie = login.headers.get('set-cookie') ?? '';
+  const stateCookieMatch = /oauth_state=([^;]+)/.exec(loginCookie);
+  const oauthStateCookie = `oauth_state=${stateCookieMatch?.[1] ?? ''}`;
+  expect(stateCookieMatch?.[1]).toBeTruthy();
+
   const callback = await ctx.app.request(
     `https://verify.test/auth/callback?code=${options.code ?? 'oauth-code'}&state=${state}`,
-    {},
+    { headers: { cookie: oauthStateCookie } },
     ctx.env,
   );
   expect(callback.status).toBe(302);
@@ -546,6 +552,7 @@ describe('OAuth2 verification end-to-end', () => {
 
   it('shows the Brave gray-zone retry guidance', async () => {
     const ctx = createContext();
+    await seedGuildConfig(ctx.env);
     const grayMock = createMockFetch({
       discordUser: {
         id: String((BigInt(Date.now() - 10 * 86_400_000 - 1_420_070_400_000) << 22n)),
@@ -588,6 +595,7 @@ describe('OAuth2 verification end-to-end', () => {
         query: '198.18.0.5',
       },
     });
+    await seedGuildConfig(ctx.env);
 
     const { sessionId } = await loginAndCallback(ctx);
     const { body } = await submit(ctx, sessionId, {

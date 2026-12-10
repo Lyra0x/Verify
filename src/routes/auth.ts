@@ -9,13 +9,17 @@
 import { Hono } from 'hono';
 import type { Env } from '../types/env';
 import {
-  createOAuthLoginUrl,
+  createOAuthLogin,
   exchangeOAuthCallback,
 } from '../services/discord/oauth';
 import { getDefaultFetcher } from '../utils/fetcher';
 
 export const SESSION_COOKIE_NAME = 'verify_session';
 const SESSION_MAX_AGE_SECONDS = 900;
+
+export const OAUTH_STATE_COOKIE_NAME = 'oauth_state';
+const OAUTH_STATE_MAX_AGE_SECONDS = 600;
+const OAUTH_STATE_COOKIE_PATH = '/auth/callback';
 
 function escapeHtml(value: string): string {
   return value
@@ -74,10 +78,50 @@ function secureSuffix(env: Env): string {
   return env.APP_BASE_URL.startsWith('https://') ? '; Secure' : '';
 }
 
+/** Parse a `Cookie` request header into a name -> value map. */
+export function parseCookies(header: string | undefined): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!header) return cookies;
+
+  for (const part of header.split(';')) {
+    const separator = part.indexOf('=');
+    if (separator <= 0) continue;
+    const name = part.slice(0, separator).trim();
+    if (!name) continue;
+    const rawValue = part.slice(separator + 1).trim();
+    try {
+      cookies[name] = decodeURIComponent(rawValue);
+    } catch {
+      cookies[name] = rawValue;
+    }
+  }
+
+  return cookies;
+}
+
 export function sessionCookie(env: Env, sessionId: string): string {
   return `${SESSION_COOKIE_NAME}=${encodeURIComponent(
     sessionId,
   )}; HttpOnly; Path=/; Max-Age=${SESSION_MAX_AGE_SECONDS}; SameSite=Lax${secureSuffix(env)}`;
+}
+
+/**
+ * Login CSRF cookie binding the browser to the `state` it just started with.
+ * Scoped to the callback path so it never ships with other requests.
+ */
+export function oauthStateCookie(env: Env, state: string): string {
+  return `${OAUTH_STATE_COOKIE_NAME}=${encodeURIComponent(
+    state,
+  )}; HttpOnly; Path=${OAUTH_STATE_COOKIE_PATH}; Max-Age=${OAUTH_STATE_MAX_AGE_SECONDS}; SameSite=Lax${secureSuffix(
+    env,
+  )}`;
+}
+
+/** Expire the OAuth state cookie; the path must match the one used to set it. */
+export function clearOAuthStateCookie(env: Env): string {
+  return `${OAUTH_STATE_COOKIE_NAME}=; HttpOnly; Path=${OAUTH_STATE_COOKIE_PATH}; Max-Age=0; SameSite=Lax${secureSuffix(
+    env,
+  )}`;
 }
 
 export const authRoutes = new Hono<{ Bindings: Env }>();
@@ -96,7 +140,8 @@ authRoutes.get('/auth/login', async (c) => {
   }
 
   try {
-    const url = await createOAuthLoginUrl(c.env, guildId);
+    const { url, state } = await createOAuthLogin(c.env, guildId);
+    c.header('Set-Cookie', oauthStateCookie(c.env, state), { append: true });
     return c.redirect(url, 302);
   } catch (error) {
     console.error('Failed to create OAuth login URL', error);
@@ -135,6 +180,20 @@ authRoutes.get('/auth/callback', async (c) => {
     );
   }
 
+  // Login CSRF check: the browser must echo the state this browser started
+  // with. A missing or mismatched cookie means a forged callback URL.
+  const cookies = parseCookies(c.req.header('Cookie'));
+  const cookieState = (cookies[OAUTH_STATE_COOKIE_NAME] ?? '').trim();
+  if (!cookieState || cookieState !== state) {
+    return c.html(
+      errorHtml(
+        '認証に失敗しました',
+        '認証の整合性を確認できませんでした。Discord から認証をやり直してください。',
+      ),
+      400,
+    );
+  }
+
   let session;
   try {
     session = await exchangeOAuthCallback(c.env, code, state, getDefaultFetcher());
@@ -151,6 +210,7 @@ authRoutes.get('/auth/callback', async (c) => {
 
   c.header('Cache-Control', 'no-store');
   c.header('X-Content-Type-Options', 'nosniff');
-  c.header('Set-Cookie', sessionCookie(c.env, session.sessionId));
+  c.header('Set-Cookie', sessionCookie(c.env, session.sessionId), { append: true });
+  c.header('Set-Cookie', clearOAuthStateCookie(c.env), { append: true });
   return c.redirect('/verify', 302);
 });

@@ -15,39 +15,70 @@ import { getVerificationSession } from '../services/discord/oauth';
 import { runVerificationPipeline } from '../services/verify/orchestrator';
 import { renderVerifyPage } from '../ui/verifyPage';
 import { getDefaultFetcher } from '../utils/fetcher';
-import { SESSION_COOKIE_NAME, errorHtml } from './auth';
+import { SESSION_COOKIE_NAME, errorHtml, parseCookies } from './auth';
 
 export const DEVICE_COOKIE_NAME = 'verify_device_token';
 const DEVICE_MAX_AGE_SECONDS = 31_536_000;
+const CONSUMED_SESSION_TTL_SECONDS = 900;
 
-function parseCookies(header: string | undefined): Record<string, string> {
-  const cookies: Record<string, string> = {};
-  if (!header) return cookies;
+/**
+ * Sessions currently inside the pipeline. The KV "consumed" marker already
+ * stops sequential replays, but two concurrent requests can both read KV
+ * before either write lands, so an in-process guard covers that window.
+ */
+const inFlightSessions = new Set<string>();
 
-  for (const part of header.split(';')) {
-    const separator = part.indexOf('=');
-    if (separator <= 0) continue;
-    const name = part.slice(0, separator).trim();
-    if (!name) continue;
-    const rawValue = part.slice(separator + 1).trim();
-    try {
-      cookies[name] = decodeURIComponent(rawValue);
-    } catch {
-      cookies[name] = rawValue;
-    }
-  }
-
-  return cookies;
+function consumedSessionKey(sessionId: string): string {
+  return `verify_session_consumed:${sessionId}`;
 }
 
-function clientIp(c: Context<{ Bindings: Env }>): string {
+const IPV4_PATTERN = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+
+function isIpv6(value: string): boolean {
+  if (!value.includes(':')) return false;
+  if (!/^[0-9a-fA-F:.]+$/.test(value)) return false;
+
+  const parts = value.split('::');
+  if (parts.length > 2) return false;
+
+  const hasCompression = parts.length === 2;
+  const headGroups = parts[0] ? parts[0].split(':') : [];
+  const tailGroups = hasCompression && parts[1] ? parts[1].split(':') : [];
+  const groups = [...headGroups, ...tailGroups];
+
+  // `::` stands in for one or more zero groups; without it all 8 must appear.
+  if (hasCompression ? groups.length > 7 : groups.length !== 8) return false;
+
+  return groups.every((group, index) => {
+    if (IPV4_PATTERN.test(group)) return index === groups.length - 1;
+    return /^[0-9a-fA-F]{1,4}$/.test(group);
+  });
+}
+
+/** Accept canonical IPv4 and IPv6 literals (including IPv4-mapped forms). */
+function isIpAddress(value: string): boolean {
+  if (!value || value.length > 45) return false;
+  return IPV4_PATTERN.test(value) || isIpv6(value);
+}
+
+/**
+ * Resolve the client IP from Cloudflare's trusted header only.
+ *
+ * Falls back to `X-Forwarded-For`/`0.0.0.0` exclusively when the deployment
+ * explicitly opts in via `ALLOW_DEV_IP_FALLBACK === 'true'` (local dev/tests).
+ */
+function clientIp(c: Context<{ Bindings: Env }>): string | null {
+  const allowFallback = c.env.ALLOW_DEV_IP_FALLBACK === 'true';
+
   const cfConnectingIp = c.req.header('CF-Connecting-IP')?.trim();
-  if (cfConnectingIp) return cfConnectingIp;
+  if (cfConnectingIp && isIpAddress(cfConnectingIp)) return cfConnectingIp;
+
+  if (!allowFallback) return null;
 
   const forwarded = c.req.header('X-Forwarded-For');
   if (forwarded) {
     const first = forwarded.split(',')[0]?.trim();
-    if (first) return first;
+    if (first && isIpAddress(first)) return first;
   }
 
   return '0.0.0.0';
@@ -73,28 +104,123 @@ function blockedResponse(message: string): VerifySubmitResponse {
 
 const MAX_PAYLOAD_BYTES = 65_536;
 
-function isFingerprintPayload(value: unknown): value is ClientFingerprintPayload {
-  if (value === null || typeof value !== 'object') return false;
-  const record = value as Record<string, unknown>;
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isBoundedString(value: unknown, maxLength: number): value is string {
+  return typeof value === 'string' && value.length <= maxLength;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isOptionalToken(value: unknown): boolean {
+  return value === undefined || value === null || isBoundedString(value, 512);
+}
+
+function isPersistentTokensValid(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!isPlainObject(value)) return false;
+  return (
+    isOptionalToken(value['localStorageToken']) &&
+    isOptionalToken(value['indexedDbToken']) &&
+    isOptionalToken(value['cacheApiToken'])
+  );
+}
+
+function isStableHardwareValid(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+
+  const stringFields = ['gpuVendor', 'gpuRenderer', 'timezone', 'language', 'platform', 'fontHash'];
+  for (const field of stringFields) {
+    if (!isBoundedString(value[field], 1024)) return false;
+  }
+
+  const numberFields = [
+    'webglMaxTextureSize',
+    'webglExtensionsCount',
+    'screenWidth',
+    'screenHeight',
+    'colorDepth',
+    'devicePixelRatio',
+    'hardwareConcurrency',
+  ];
+  for (const field of numberFields) {
+    if (!isFiniteNumber(value[field])) return false;
+  }
+
+  const deviceMemory = value['deviceMemory'];
+  if (deviceMemory !== null && !isFiniteNumber(deviceMemory)) return false;
+
+  const viewportDims = value['webglMaxViewportDims'];
   if (
-    typeof record['sessionId'] !== 'string' ||
-    record['sessionId'].length === 0 ||
-    record['sessionId'].length > 128 ||
-    typeof record['turnstileToken'] !== 'string' ||
-    record['turnstileToken'].length > 4096 ||
-    record['stableHardware'] === null ||
-    typeof record['stableHardware'] !== 'object' ||
-    record['highPrecision'] === null ||
-    typeof record['highPrecision'] !== 'object' ||
-    record['antiFp'] === null ||
-    typeof record['antiFp'] !== 'object'
+    !Array.isArray(viewportDims) ||
+    viewportDims.length !== 2 ||
+    !viewportDims.every((dim) => isFiniteNumber(dim))
   ) {
     return false;
   }
 
-  const antiFp = record['antiFp'] as Record<string, unknown>;
-  if (!Array.isArray(antiFp['tamperSignals'])) return false;
-  if (!antiFp['tamperSignals'].every((item) => typeof item === 'string')) return false;
+  const languages = value['languages'];
+  if (
+    !Array.isArray(languages) ||
+    languages.length > 20 ||
+    !languages.every((language) => typeof language === 'string')
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+function isHighPrecisionValid(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+
+  return ['canvasHash1', 'canvasHash2', 'audioHash1', 'audioHash2', 'webglRenderHash'].every(
+    (field) => isBoundedString(value[field], 256),
+  );
+}
+
+function isAntiFpValid(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+
+  const booleanFields = [
+    'isBrave',
+    'canvasFarblingDiff',
+    'audioFarblingDiff',
+    'prototypeTampered',
+    'storageRestricted',
+    'localStorageAvailable',
+    'indexedDbAvailable',
+    'cacheApiAvailable',
+  ];
+  for (const field of booleanFields) {
+    if (typeof value[field] !== 'boolean') return false;
+  }
+
+  const tamperSignals = value['tamperSignals'];
+  if (
+    !Array.isArray(tamperSignals) ||
+    tamperSignals.length > 50 ||
+    !tamperSignals.every((signal) => isBoundedString(signal, 256))
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+function isFingerprintPayload(value: unknown): value is ClientFingerprintPayload {
+  if (!isPlainObject(value)) return false;
+
+  if (!isBoundedString(value['sessionId'], 128) || value['sessionId'].length === 0) return false;
+  if (!isBoundedString(value['turnstileToken'], 4096)) return false;
+  if (!isPersistentTokensValid(value['persistentTokens'])) return false;
+  if (!isStableHardwareValid(value['stableHardware'])) return false;
+  if (!isHighPrecisionValid(value['highPrecision'])) return false;
+  if (!isAntiFpValid(value['antiFp'])) return false;
 
   return true;
 }
@@ -176,6 +302,14 @@ verifyRoutes.post('/api/verify/submit', async (c) => {
 
   const payload = body;
 
+  // Cloudflare is the only trusted source for the client IP. Without it the
+  // whole phase 3 (VPN/proxy) and phase 2 (IP+FP) chain is meaningless, so
+  // refuse rather than scoring against a forged or placeholder address.
+  const ip = clientIp(c);
+  if (!ip) {
+    return c.json(blockedResponse('クライアント IP アドレスを確認できませんでした。'), 400);
+  }
+
   const cookies = parseCookies(c.req.header('Cookie'));
   const cookieSessionId = (cookies[SESSION_COOKIE_NAME] ?? '').trim();
   if (!cookieSessionId || cookieSessionId !== payload.sessionId) {
@@ -187,24 +321,52 @@ verifyRoutes.post('/api/verify/submit', async (c) => {
     );
   }
 
-  const session = await getVerificationSession(c.env, payload.sessionId);
-  if (!session) {
+  // A session is single-use: concurrent submissions and any replay after
+  // `pending_review` / `retry_standard_browser` are rejected. Claim the
+  // in-flight slot synchronously so two racing requests cannot both pass the
+  // check before either writes the KV marker.
+  if (inFlightSessions.has(payload.sessionId)) {
     return c.json(
-      blockedResponse(
-        '認証セッションの有効期限が切れました。Discord からもう一度やり直してください。',
-      ),
-      401,
+      blockedResponse('この認証はすでに処理中です。しばらくしてからもう一度お試しください。'),
+      409,
     );
   }
+  inFlightSessions.add(payload.sessionId);
 
   const cookieDeviceToken = cookies[DEVICE_COOKIE_NAME] ?? null;
 
   let result: VerifySubmitResponse;
   try {
+    if (await c.env.CACHE.get(consumedSessionKey(payload.sessionId))) {
+      return c.json(
+        blockedResponse(
+          'この認証セッションはすでに使用されています。Discord からもう一度やり直してください。',
+        ),
+        401,
+      );
+    }
+
+    const session = await getVerificationSession(c.env, payload.sessionId);
+    if (!session) {
+      return c.json(
+        blockedResponse(
+          '認証セッションの有効期限が切れました。Discord からもう一度やり直してください。',
+        ),
+        401,
+      );
+    }
+
+    // Burn the session before the pipeline runs so a replay cannot race it. The
+    // marker outlives the session so late replays still see "already used".
+    await c.env.CACHE.put(consumedSessionKey(payload.sessionId), String(Date.now()), {
+      expirationTtl: CONSUMED_SESSION_TTL_SECONDS,
+    });
+    await c.env.CACHE.delete(`verify_session:${payload.sessionId}`);
+
     result = await runVerificationPipeline(c.env, {
       session,
       payload,
-      ip: clientIp(c),
+      ip,
       cookieDeviceToken,
       fetcher: getDefaultFetcher(),
     });
@@ -221,6 +383,8 @@ verifyRoutes.post('/api/verify/submit', async (c) => {
       } satisfies VerifySubmitResponse,
       500,
     );
+  } finally {
+    inFlightSessions.delete(payload.sessionId);
   }
 
   if (result.issuedDeviceToken) {

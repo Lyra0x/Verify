@@ -16,6 +16,7 @@ import type { Env } from '../../types/env';
 const DISCORD_API_BASE = 'https://discord.com/api/v10';
 const DISCORD_AUTHORIZE_URL = 'https://discord.com/oauth2/authorize';
 const OAUTH_SCOPES = 'identify email guilds connections';
+const REQUIRED_SCOPES = ['identify', 'email', 'guilds', 'connections'] as const;
 const STATE_TTL_SECONDS = 600;
 const SESSION_TTL_SECONDS = 900;
 
@@ -42,8 +43,14 @@ export function buildOAuthRedirectUri(env: Env): string {
 
 /**
  * Create a Discord OAuth2 authorize URL and persist the `state` -> guild binding.
+ *
+ * The caller needs the raw `state` for the login CSRF cookie, so this returns
+ * both the URL and the state instead of only the URL.
  */
-export async function createOAuthLoginUrl(env: Env, guildId: string): Promise<string> {
+export async function createOAuthLogin(
+  env: Env,
+  guildId: string,
+): Promise<{ url: string; state: string }> {
   const state = crypto.randomUUID();
   const record: OAuthStateRecord = { guildId, createdAt: Date.now() };
 
@@ -59,7 +66,13 @@ export async function createOAuthLoginUrl(env: Env, guildId: string): Promise<st
   url.searchParams.set('state', state);
   // Intentionally no `prompt`: returning users are not asked to re-approve.
 
-  return url.toString();
+  return { url: url.toString(), state };
+}
+
+/** Create a Discord OAuth2 authorize URL and persist the `state` -> guild binding. */
+export async function createOAuthLoginUrl(env: Env, guildId: string): Promise<string> {
+  const { url } = await createOAuthLogin(env, guildId);
+  return url;
 }
 
 async function fetchJson<T>(
@@ -88,18 +101,6 @@ async function fetchJson<T>(
   return (await res.json()) as T;
 }
 
-async function fetchJsonOrNull<T>(
-  fetcher: typeof fetch,
-  url: string,
-  accessToken: string,
-): Promise<T | null> {
-  try {
-    return await fetchJson<T>(fetcher, url, accessToken);
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Validate the OAuth state, exchange the code, fetch the Discord profile data,
  * and persist the resulting verification session in KV.
@@ -112,6 +113,7 @@ export async function exchangeOAuthCallback(
 ): Promise<VerificationSession> {
   const effectiveFetcher = fetcher ?? fetch;
 
+  if (!code || !code.trim()) throw new Error('Missing OAuth code');
   if (!state) throw new Error('Missing OAuth state');
 
   const stateKey = `oauth_state:${state}`;
@@ -158,14 +160,24 @@ export async function exchangeOAuthCallback(
   const token = (await tokenRes.json()) as DiscordTokenResponse;
   if (!token.access_token) throw new Error('Discord token exchange returned no access token');
 
+  const grantedScopes = (token.scope ?? '')
+    .split(/\s+/)
+    .filter((scope) => scope.length > 0);
+  const missingScopes = REQUIRED_SCOPES.filter((scope) => !grantedScopes.includes(scope));
+  if (missingScopes.length > 0) {
+    throw new Error(`Discord token exchange is missing required scopes: ${missingScopes.join(', ')}`);
+  }
+
+  // Fail closed: any Discord API error aborts authentication instead of
+  // silently treating an incomplete profile as "no guilds / no connections".
   const [user, guilds, connections] = await Promise.all([
     fetchJson<DiscordOAuthUser>(effectiveFetcher, `${DISCORD_API_BASE}/users/@me`, token.access_token),
-    fetchJsonOrNull<DiscordOAuthGuild[]>(
+    fetchJson<DiscordOAuthGuild[]>(
       effectiveFetcher,
       `${DISCORD_API_BASE}/users/@me/guilds`,
       token.access_token,
     ),
-    fetchJsonOrNull<DiscordOAuthConnection[]>(
+    fetchJson<DiscordOAuthConnection[]>(
       effectiveFetcher,
       `${DISCORD_API_BASE}/users/@me/connections`,
       token.access_token,
@@ -176,8 +188,8 @@ export async function exchangeOAuthCallback(
     sessionId: crypto.randomUUID(),
     guildId: stateRecord.guildId,
     user,
-    guilds: guilds ?? [],
-    connections: connections ?? [],
+    guilds,
+    connections,
     createdAt: Date.now(),
   };
 

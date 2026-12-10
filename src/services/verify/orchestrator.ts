@@ -20,6 +20,7 @@
 import type {
   ClientFingerprintPayload,
   GuildConfigRow,
+  ScoreBreakdownItem,
   VerificationDecision,
   VerificationSession,
   VerifySubmitResponse,
@@ -69,13 +70,11 @@ function truncate(value: string, max = 1000): string {
 }
 
 async function loadGuildConfig(env: Env, guildId: string): Promise<GuildConfigRow | null> {
-  try {
-    return await env.DB.prepare('SELECT * FROM guild_configs WHERE guild_id = ?')
-      .bind(guildId)
-      .first<GuildConfigRow>();
-  } catch {
-    return null;
-  }
+  // A DB failure must surface as a 500, never as "no config". Swallowing it
+  // used to make an unconfigured-looking guild approve every member.
+  return await env.DB.prepare('SELECT * FROM guild_configs WHERE guild_id = ?')
+    .bind(guildId)
+    .first<GuildConfigRow>();
 }
 
 /** Best-effort moderation log; a Discord/DB failure must never break verification. */
@@ -371,6 +370,39 @@ export async function runVerificationPipeline(
   const guildConfig = await loadGuildConfig(env, session.guildId);
 
   /* ------------------------------------------------------------------ */
+  /* Guild config — fail closed when the guild was never set up          */
+  /* ------------------------------------------------------------------ */
+  if (guildConfig === null) {
+    await writeVerificationLog(env, {
+      discordId: session.user.id,
+      guildId: session.guildId,
+      personId: null,
+      phase: 'phase1_hard_gate',
+      decision: 'blocked',
+      riskScore: 100,
+      ip,
+      details: {
+        reason: 'guild_not_configured',
+        guildId: session.guildId,
+        message: 'No guild_configs row exists for this guild.',
+      },
+      now,
+    });
+
+    await deleteSessionBestEffort(env, session.sessionId);
+
+    return {
+      ok: false,
+      decision: 'blocked',
+      phase: 'phase1_hard_gate',
+      score: 100,
+      title: '設定未完了',
+      message:
+        'このサーバーの認証設定が見つかりません。サーバー管理者にお問い合わせください。',
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Phase 1 — hard gates                                               */
   /* ------------------------------------------------------------------ */
   const phase1 = await runPhase1HardGate(
@@ -629,6 +661,59 @@ export async function runVerificationPipeline(
     }
   }
 
+  // Role assignment happens before anything is persisted: the final decision
+  // must describe what actually happened, and a user without the role was not
+  // approved no matter what phase 4 scored.
+  let finalDecision: VerificationDecision = phase4.decision;
+  let roleFailure: { status: number; error: string } | null = null;
+
+  if (phase4.decision === 'approved' && guildConfig.verified_role_id) {
+    let roleAssignment: { ok: boolean; status: number; error?: string };
+    try {
+      const result = await assignVerifiedRole(
+        env.DISCORD_BOT_TOKEN,
+        session.guildId,
+        session.user.id,
+        guildConfig.verified_role_id,
+        fetcher,
+      );
+      roleAssignment = { ok: result.ok, status: result.status, error: result.error };
+    } catch (error) {
+      roleAssignment = {
+        ok: false,
+        status: 0,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+
+    if (!roleAssignment.ok) {
+      finalDecision = 'pending_review';
+      roleFailure = {
+        status: roleAssignment.status,
+        error: roleAssignment.error ?? 'unknown error',
+      };
+      console.error(
+        `Failed to assign verified role in guild ${session.guildId} to ${session.user.id}`,
+        roleFailure,
+      );
+    }
+  }
+
+  const breakdownReasons = phase4.breakdown.map(
+    (item) => `${item.signal}: +${item.points} (${item.detail})`,
+  );
+
+  const finalReasons: ScoreBreakdownItem[] = roleFailure
+    ? [
+        ...phase4.breakdown,
+        {
+          signal: 'role_assignment_failed',
+          points: 0,
+          detail: `Discord role assignment failed (${roleFailure.status}: ${roleFailure.error})`,
+        },
+      ]
+    : phase4.breakdown;
+
   await insertFingerprintRecord(env, {
     session,
     personId,
@@ -638,32 +723,30 @@ export async function runVerificationPipeline(
     payload,
     stableHwHash: phase4.stableHwHash,
     score: phase4.score,
-    decision: phase4.decision,
+    decision: finalDecision,
     antiFpDetected: phase4.antiFpDetected,
-    reasons: phase4.breakdown,
+    reasons: finalReasons,
     now,
   });
-
-  const breakdownReasons = phase4.breakdown.map(
-    (item) => `${item.signal}: +${item.points} (${item.detail})`,
-  );
 
   await writeVerificationLog(env, {
     discordId: session.user.id,
     guildId: session.guildId,
     personId,
     phase: 'phase4_risk_scoring',
-    decision: phase4.decision,
+    decision: finalDecision,
     riskScore: phase4.score,
     ip,
     details: {
       score: phase4.score,
-      decision: phase4.decision,
+      decision: finalDecision,
+      phase4Decision: phase4.decision,
       antiFpDetected: phase4.antiFpDetected,
-      breakdown: phase4.breakdown,
+      breakdown: finalReasons,
       matchedPersonIds: phase4.matchedPersonIds,
       matchedDiscordIds: phase4.matchedDiscordIds,
       shouldPermanentLink: phase4.shouldPermanentLink,
+      roleAssignmentFailed: roleFailure,
     },
     now,
   });
@@ -671,58 +754,7 @@ export async function runVerificationPipeline(
   /* ------------------------------------------------------------------ */
   /* Decision handling                                                  */
   /* ------------------------------------------------------------------ */
-  if (phase4.decision === 'approved') {
-    let roleAssignment: { ok: boolean; status: number; error?: string } | null = null;
-    if (guildConfig?.verified_role_id) {
-      try {
-        const result = await assignVerifiedRole(
-          env.DISCORD_BOT_TOKEN,
-          session.guildId,
-          session.user.id,
-          guildConfig.verified_role_id,
-          fetcher,
-        );
-        roleAssignment = { ok: result.ok, status: result.status, error: result.error };
-      } catch (error) {
-        roleAssignment = {
-          ok: false,
-          status: 0,
-          error: error instanceof Error ? error.message : String(error),
-        };
-      }
-
-      if (!roleAssignment.ok) {
-        console.error(
-          `Failed to assign verified role in guild ${session.guildId} to ${session.user.id}`,
-          roleAssignment,
-        );
-        await sendModLog(
-          env,
-          guildConfig,
-          {
-            title: 'ロール付与失敗 (承認済みユーザー)',
-            description: `Role ${guildConfig.verified_role_id} could not be assigned (${roleAssignment.status}: ${roleAssignment.error ?? 'unknown'}).`,
-            color: EMBED_COLOR_WARNING,
-            fields: baseLogFields(session, 'phase4_risk_scoring', phase4.score, breakdownReasons),
-          },
-          fetcher,
-        );
-
-        await deleteSessionBestEffort(env, session.sessionId);
-
-        return {
-          ok: false,
-          decision: 'pending_review',
-          phase: 'phase4_risk_scoring',
-          score: phase4.score,
-          title: 'ロール付与エラー',
-          message:
-            '認証チェックは通過しましたが、Discord ロールの付与に失敗しました。サーバー管理者にお問い合わせください。',
-          issuedDeviceToken,
-        };
-      }
-    }
-
+  if (finalDecision === 'approved') {
     await env.DB.prepare(
       'UPDATE users SET is_verified = 1, updated_at = ? WHERE discord_id = ?',
     )
@@ -743,7 +775,7 @@ export async function runVerificationPipeline(
     };
   }
 
-  if (phase4.decision === 'retry_standard_browser') {
+  if (finalDecision === 'retry_standard_browser') {
     const guidance =
       phase4.guidanceMessage ??
       '標準ブラウザ（Chrome / Safari 等）またはシールド OFF で再認証してください。';
@@ -760,6 +792,8 @@ export async function runVerificationPipeline(
       fetcher,
     );
 
+    await deleteSessionBestEffort(env, session.sessionId);
+
     return {
       ok: false,
       decision: 'retry_standard_browser',
@@ -772,7 +806,34 @@ export async function runVerificationPipeline(
     };
   }
 
-  if (phase4.decision === 'pending_review') {
+  if (finalDecision === 'pending_review') {
+    if (roleFailure) {
+      await sendModLog(
+        env,
+        guildConfig,
+        {
+          title: 'ロール付与失敗 (承認済みユーザー)',
+          description: `Role ${guildConfig.verified_role_id} could not be assigned (${roleFailure.status}: ${roleFailure.error}).`,
+          color: EMBED_COLOR_WARNING,
+          fields: baseLogFields(session, 'phase4_risk_scoring', phase4.score, breakdownReasons),
+        },
+        fetcher,
+      );
+
+      await deleteSessionBestEffort(env, session.sessionId);
+
+      return {
+        ok: false,
+        decision: 'pending_review',
+        phase: 'phase4_risk_scoring',
+        score: phase4.score,
+        title: 'ロール付与エラー',
+        message:
+          '認証チェックは通過しましたが、Discord ロールの付与に失敗しました。サーバー管理者にお問い合わせください。',
+        issuedDeviceToken,
+      };
+    }
+
     const guidance = phase4.guidanceMessage ?? '追加確認が必要です。運営の承認をお待ちください。';
 
     await sendModLog(
@@ -786,6 +847,8 @@ export async function runVerificationPipeline(
       },
       fetcher,
     );
+
+    await deleteSessionBestEffort(env, session.sessionId);
 
     return {
       ok: false,
