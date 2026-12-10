@@ -19,4 +19,8 @@ export interface Env {
   TURNSTILE_SECRET_KEY: string;
 
   HMAC_SECRET: string;
+
+  BOT_OWNER_IDS?: string;
+  ADMIN_GUILD_ID?: string;
+  ALLOW_DEV_IP_FALLBACK?: string;
 }

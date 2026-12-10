@@ -32,3 +32,7 @@ id = "00000000000000000000000000000000"
 # - TURNSTILE_SITE_KEY
 # - TURNSTILE_SECRET_KEY
 # - HMAC_SECRET
+# Optional access control / local dev vars:
+# - BOT_OWNER_IDS (comma-separated Discord user IDs allowed to manage global blacklist/whitelist)
+# - ADMIN_GUILD_ID (Discord guild ID allowed to manage global blacklist/whitelist)
+# - ALLOW_DEV_IP_FALLBACK ("true" only for local development without CF-Connecting-IP)
