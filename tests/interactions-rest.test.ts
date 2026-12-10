@@ -358,6 +358,38 @@ describe('/alt-check guild scoping', () => {
     expect(fieldValue(body, 'Latest fingerprint')).toContain('192.0.2.0/24');
     expect(fieldValue(body, 'Linked accounts (2)')).toContain(otherClusterUserId);
   });
+
+  it('rejects a non-administrator in ADMIN_GUILD_ID from /alt-check', async () => {
+    const ctx = createContext({ ADMIN_GUILD_ID: TEST_GUILD_ID });
+    const targetId = '666666666666666666';
+    const personId = await seedUser(ctx.env, {
+      discordId: targetId,
+      username: 'target',
+      normalizedEmail: 'shared@gmail.com',
+    });
+    await seedFingerprint(ctx.env, {
+      discordId: targetId,
+      personId,
+      guildId: OTHER_GUILD_ID,
+      ipPrefix24: '192.0.2.0/24',
+    });
+
+    const response = await signedRequest(
+      ctx,
+      command(
+        'alt-check',
+        [{ name: 'user', type: 3, value: targetId }],
+        '0',
+      ),
+    );
+    const body = await jsonBody(response);
+
+    expect(body.data.flags).toBe(64);
+    expect(body.data.content).toContain('Administrator');
+    // No privileged data may leak from the admin guild bypass.
+    expect(JSON.stringify(body)).not.toContain('shared@gmail.com');
+    expect(JSON.stringify(body)).not.toContain('192.0.2.0/24');
+  });
 });
 
 /* -------------------------------------------------------------------------- */

@@ -733,7 +733,8 @@ async function handleApplicationCommand(
   const userId = interactionUserId(interaction);
   const botOwner = isBotOwner(env, userId);
   const adminGuild = isAdminGuild(env, guildId);
-  const elevated = botOwner || adminGuild;
+  const elevated =
+    botOwner || (adminGuild && hasAdministrativePermission(interaction.member));
   const isGlobalCommand = name === 'blacklist-guild' || name === 'whitelist-domain';
 
   if (isGlobalCommand) {

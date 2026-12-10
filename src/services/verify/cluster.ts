@@ -167,14 +167,27 @@ export async function unionClusters(
   banReason?: string,
   now: number = Date.now(),
 ): Promise<IdentityClusterRow> {
+  // A retry may resume after the merge half-committed (the merged node was
+  // reparented but the canonical row update lost its race). Carry the ban
+  // forward so the retry can still apply it to the now-canonical root.
+  let pendingBan = false;
+  let pendingBanReason: string | null = null;
+
   for (let attempt = 0; attempt < MAX_UNION_ATTEMPTS; attempt++) {
     const rootA = await ensureCluster(db, personIdA, now);
     const rootB = await ensureCluster(db, personIdB, now);
 
-    const shouldBan =
-      rootA.is_banned === 1 || rootB.is_banned === 1 || Boolean(banReason);
-    const effectiveBanReason = shouldBan
-      ? (banReason ?? rootA.ban_reason ?? rootB.ban_reason ?? null)
+    const shouldBan: boolean =
+      pendingBan ||
+      rootA.is_banned === 1 ||
+      rootB.is_banned === 1 ||
+      Boolean(banReason);
+    const effectiveBanReason: string | null = shouldBan
+      ? (pendingBanReason ??
+        banReason ??
+        rootA.ban_reason ??
+        rootB.ban_reason ??
+        null)
       : null;
 
     // Advance `updated_at` on mutation so concurrent writers holding the old
@@ -186,13 +199,16 @@ export async function unionClusters(
     );
 
     if (rootA.person_id === rootB.person_id) {
-      if (banReason && (!rootA.is_banned || rootA.ban_reason !== banReason)) {
+      if (
+        shouldBan &&
+        (!rootA.is_banned || rootA.ban_reason !== effectiveBanReason)
+      ) {
         const updated = await db
           .prepare(
             'UPDATE identity_clusters SET is_banned = 1, ban_reason = ?, updated_at = ? WHERE person_id = ? AND parent_id = ? AND updated_at = ?',
           )
           .bind(
-            banReason,
+            effectiveBanReason,
             nextUpdatedAt,
             rootA.person_id,
             rootA.parent_id,
@@ -204,7 +220,7 @@ export async function unionClusters(
         return {
           ...rootA,
           is_banned: 1,
-          ban_reason: banReason,
+          ban_reason: effectiveBanReason,
           updated_at: nextUpdatedAt,
         };
       }
@@ -225,20 +241,32 @@ export async function unionClusters(
       merged = rootA;
     }
 
+    // Win the optimistic lock on the merged node *before* touching any child
+    // table. D1 does not roll a batch back when a guarded UPDATE matches zero
+    // rows, so including the repointing updates in the same batch as this
+    // check would leave `users` / `device_tokens` / `fingerprint_records`
+    // repointed even when the merge itself lost the race.
+    const mergedUpdate = await db
+      .prepare(
+        'UPDATE identity_clusters SET parent_id = ?, is_banned = ?, ban_reason = ?, updated_at = ? WHERE person_id = ? AND parent_id = ? AND updated_at = ?',
+      )
+      .bind(
+        canonical.person_id,
+        shouldBan ? 1 : 0,
+        effectiveBanReason,
+        nextUpdatedAt,
+        merged.person_id,
+        merged.parent_id,
+        merged.updated_at,
+      )
+      .run();
+
+    if (updateChanges(mergedUpdate) === 0) {
+      // Nothing was written: retry from fresh roots.
+      continue;
+    }
+
     const results = await db.batch([
-      db
-        .prepare(
-          'UPDATE identity_clusters SET parent_id = ?, is_banned = ?, ban_reason = ?, updated_at = ? WHERE person_id = ? AND parent_id = ? AND updated_at = ?',
-        )
-        .bind(
-          canonical.person_id,
-          shouldBan ? 1 : 0,
-          effectiveBanReason,
-          nextUpdatedAt,
-          merged.person_id,
-          merged.parent_id,
-          merged.updated_at,
-        ),
       db
         .prepare(
           'UPDATE identity_clusters SET is_banned = ?, ban_reason = ?, updated_at = ? WHERE person_id = ? AND parent_id = ? AND updated_at = ?',
@@ -262,17 +290,13 @@ export async function unionClusters(
         .bind(canonical.person_id, merged.person_id),
     ]);
 
-    // Both cluster rows must have been updated by this attempt. A zero row
-    // count means another writer changed `updated_at` first: retry from fresh
-    // roots rather than clobbering their change.
-    const mergedUpdate = results[0];
-    const canonicalUpdate = results[1];
-    if (
-      !mergedUpdate ||
-      !canonicalUpdate ||
-      updateChanges(mergedUpdate) === 0 ||
-      updateChanges(canonicalUpdate) === 0
-    ) {
+    // The merged node now points at the canonical root, so the child rows are
+    // consistently repointed either way. If the canonical update lost its own
+    // race, retry to re-apply the ban / reason against the new root state.
+    const canonicalUpdate = results[0];
+    if (!canonicalUpdate || updateChanges(canonicalUpdate) === 0) {
+      pendingBan = shouldBan;
+      pendingBanReason = effectiveBanReason;
       continue;
     }
 
@@ -312,46 +336,78 @@ export async function unbanCluster(
   personId: string,
   now: number = Date.now(),
 ): Promise<void> {
-  const root = await findRoot(db, personId);
-  if (!root) return;
+  for (let attempt = 0; attempt < MAX_UNION_ATTEMPTS; attempt++) {
+    const root = await findRoot(db, personId);
+    if (!root) return;
 
-  // The root holds the cluster-level ban, but a child row may still carry a
-  // stale `is_banned = 1` from an earlier merge. Clear every node in the
-  // cluster so no member inherits a ban through a stale row.
-  const personIds = new Set<string>([root.person_id]);
-  let frontier: string[] = [root.person_id];
+    // The root holds the cluster-level ban, but a child row may still carry a
+    // stale `is_banned = 1` from an earlier merge. Clear every node in the
+    // cluster so no member inherits a ban through a stale row.
+    const personIds = new Set<string>([root.person_id]);
+    let frontier: string[] = [root.person_id];
 
-  while (frontier.length > 0) {
-    const next: string[] = [];
+    while (frontier.length > 0) {
+      const next: string[] = [];
 
-    for (const chunk of chunkArray(frontier, IN_CHUNK_SIZE)) {
-      const placeholders = chunk.map(() => '?').join(', ');
-      const rows = await db
-        .prepare(
-          `SELECT person_id FROM identity_clusters WHERE parent_id IN (${placeholders})`,
-        )
-        .bind(...chunk)
-        .all<{ person_id: string }>();
+      for (const chunk of chunkArray(frontier, IN_CHUNK_SIZE)) {
+        const placeholders = chunk.map(() => '?').join(', ');
+        const rows = await db
+          .prepare(
+            `SELECT person_id FROM identity_clusters WHERE parent_id IN (${placeholders})`,
+          )
+          .bind(...chunk)
+          .all<{ person_id: string }>();
 
-      for (const row of rows.results ?? []) {
-        if (personIds.has(row.person_id)) continue;
-        personIds.add(row.person_id);
-        next.push(row.person_id);
+        for (const row of rows.results ?? []) {
+          if (personIds.has(row.person_id)) continue;
+          personIds.add(row.person_id);
+          next.push(row.person_id);
+        }
       }
+
+      frontier = next;
     }
 
-    frontier = next;
+    const nextUpdatedAt = Math.max(now, root.updated_at + 1);
+    const statements: D1PreparedStatement[] = [
+      db
+        .prepare(
+          'UPDATE identity_clusters SET is_banned = 0, ban_reason = NULL, updated_at = ? WHERE person_id = ? AND updated_at = ?',
+        )
+        .bind(nextUpdatedAt, root.person_id, root.updated_at),
+    ];
+
+    const descendants = [...personIds].filter(
+      (id) => id !== root.person_id,
+    );
+    for (const chunk of chunkArray(descendants, IN_CHUNK_SIZE)) {
+      const placeholders = chunk.map(() => '?').join(', ');
+      // Guard each child clear on the root update in statement 0 having won the
+      // optimistic lock. D1 runs a batch in order and treats a zero-row UPDATE
+      // as success, so without this guard a concurrent ban that bumped the root
+      // would still have its stale child flags cleared.
+      statements.push(
+        db
+          .prepare(
+            `UPDATE identity_clusters SET is_banned = 0, ban_reason = NULL, updated_at = ? WHERE person_id IN (${placeholders}) AND EXISTS (SELECT 1 FROM identity_clusters AS guard WHERE guard.person_id = ? AND guard.updated_at = ?)`,
+          )
+          .bind(nextUpdatedAt, ...chunk, root.person_id, nextUpdatedAt),
+      );
+    }
+
+    const results = await db.batch(statements);
+    const rootUpdate = results[0];
+    if (rootUpdate && updateChanges(rootUpdate) === 1) {
+      return;
+    }
+
+    // Lost the race: a concurrent union/ban changed the root first. Nothing was
+    // cleared (the guarded child statements were no-ops), so retry fresh.
   }
 
-  for (const chunk of chunkArray([...personIds], IN_CHUNK_SIZE)) {
-    const placeholders = chunk.map(() => '?').join(', ');
-    await db
-      .prepare(
-        `UPDATE identity_clusters SET is_banned = 0, ban_reason = NULL, updated_at = ? WHERE person_id IN (${placeholders})`,
-      )
-      .bind(now, ...chunk)
-      .run();
-  }
+  throw new Error(
+    'unbanCluster: optimistic lock retries exhausted (concurrent cluster updates)',
+  );
 }
 
 /**

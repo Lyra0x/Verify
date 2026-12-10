@@ -239,6 +239,218 @@ describe('identity clusters (union-find)', () => {
     ]);
   });
 
+  it('does not repoint child rows when unionClusters loses every optimistic lock', async () => {
+    const env = await makeTestEnv();
+    await seedUser(env, {
+      discordId: 'discord-partial-a',
+      personId: 'person-partial-a',
+    });
+    await seedUser(env, {
+      discordId: 'discord-partial-b',
+      personId: 'person-partial-b',
+    });
+    await seedDeviceToken(env, {
+      tokenId: 'token-partial-b',
+      discordId: 'discord-partial-b',
+      personId: 'person-partial-b',
+    });
+    await seedFingerprint(env, {
+      discordId: 'discord-partial-b',
+      personId: 'person-partial-b',
+    });
+
+    const realDb = env.DB;
+    let conflicts = 0;
+    const racingDb = {
+      prepare: (sql: string) => {
+        const statement = realDb.prepare(sql);
+        if (
+          !sql.startsWith(
+            'UPDATE identity_clusters SET parent_id = ?, is_banned = ?',
+          )
+        ) {
+          return statement;
+        }
+        return {
+          bind: (...args: unknown[]) => {
+            const bound = statement.bind(...args);
+            return {
+              run: async () => {
+                conflicts++;
+                // A concurrent writer bumps updated_at after we read the root,
+                // so our conditional UPDATE always matches zero rows.
+                await realDb
+                  .prepare(
+                    'UPDATE identity_clusters SET updated_at = updated_at + 100',
+                  )
+                  .run();
+                return bound.run();
+              },
+            };
+          },
+        } as unknown as D1PreparedStatement;
+      },
+      batch: (statements: D1PreparedStatement[]) => realDb.batch(statements),
+      exec: (sql: string) => realDb.exec(sql),
+      dump: () => realDb.dump(),
+    } as unknown as D1Database;
+
+    await expect(
+      unionClusters(racingDb, 'person-partial-a', 'person-partial-b', 'race'),
+    ).rejects.toThrow('optimistic lock retries exhausted');
+
+    expect(conflicts).toBe(5);
+
+    const clusters = await realDb
+      .prepare(
+        'SELECT person_id, parent_id FROM identity_clusters ORDER BY person_id',
+      )
+      .all<{ person_id: string; parent_id: string }>();
+    expect(clusters.results).toEqual([
+      { person_id: 'person-partial-a', parent_id: 'person-partial-a' },
+      { person_id: 'person-partial-b', parent_id: 'person-partial-b' },
+    ]);
+
+    const users = await realDb
+      .prepare('SELECT discord_id, person_id FROM users ORDER BY discord_id')
+      .all<{ discord_id: string; person_id: string }>();
+    expect(users.results).toEqual([
+      { discord_id: 'discord-partial-a', person_id: 'person-partial-a' },
+      { discord_id: 'discord-partial-b', person_id: 'person-partial-b' },
+    ]);
+
+    const tokens = await realDb
+      .prepare('SELECT token_id, person_id FROM device_tokens')
+      .all<{ token_id: string; person_id: string }>();
+    expect(tokens.results).toEqual([
+      { token_id: 'token-partial-b', person_id: 'person-partial-b' },
+    ]);
+
+    const fingerprints = await realDb
+      .prepare('SELECT person_id FROM fingerprint_records')
+      .all<{ person_id: string }>();
+    expect(fingerprints.results).toEqual([
+      { person_id: 'person-partial-b' },
+    ]);
+  });
+
+  it('retries unbanCluster when a concurrent writer bumps the root updated_at', async () => {
+    const env = await makeTestEnv();
+    await seedCluster(env, 'person-unban-lock', { banned: true, reason: 'raid' });
+    await seedCluster(env, 'person-unban-lock-child', {
+      banned: true,
+      reason: 'stale',
+    });
+    await env.DB.prepare(
+      'UPDATE identity_clusters SET parent_id = ? WHERE person_id = ?',
+    )
+      .bind('person-unban-lock', 'person-unban-lock-child')
+      .run();
+
+    const realDb = env.DB;
+    let interferences = 0;
+    const racingDb = {
+      prepare: (sql: string) => realDb.prepare(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        if (interferences === 0) {
+          interferences++;
+          // Simulate a concurrent ban landing between findRoot and the update.
+          await realDb
+            .prepare(
+              'UPDATE identity_clusters SET is_banned = 1, ban_reason = ?, updated_at = updated_at + 100 WHERE person_id = ?',
+            )
+            .bind('concurrent ban', 'person-unban-lock')
+            .run();
+        }
+        return realDb.batch(statements);
+      },
+      exec: (sql: string) => realDb.exec(sql),
+      dump: () => realDb.dump(),
+    } as unknown as D1Database;
+
+    await unbanCluster(racingDb, 'person-unban-lock');
+
+    expect(interferences).toBe(1);
+    const rows = await realDb
+      .prepare(
+        'SELECT person_id, is_banned, ban_reason FROM identity_clusters ORDER BY person_id',
+      )
+      .all<{
+        person_id: string;
+        is_banned: number;
+        ban_reason: string | null;
+      }>();
+    expect(rows.results).toEqual([
+      { person_id: 'person-unban-lock', is_banned: 0, ban_reason: null },
+      {
+        person_id: 'person-unban-lock-child',
+        is_banned: 0,
+        ban_reason: null,
+      },
+    ]);
+  });
+
+  it('does not clear cluster bans when unbanCluster loses every optimistic lock', async () => {
+    const env = await makeTestEnv();
+    await seedCluster(env, 'person-unban-guard', { banned: true, reason: 'raid' });
+    await seedCluster(env, 'person-unban-guard-child', {
+      banned: true,
+      reason: 'stale',
+    });
+    await env.DB.prepare(
+      'UPDATE identity_clusters SET parent_id = ? WHERE person_id = ?',
+    )
+      .bind('person-unban-guard', 'person-unban-guard-child')
+      .run();
+
+    const realDb = env.DB;
+    let conflicts = 0;
+    const racingDb = {
+      prepare: (sql: string) => realDb.prepare(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        conflicts++;
+        // Every attempt loses the race, so the guarded child clears must never
+        // run and the concurrent ban must survive.
+        await realDb
+          .prepare(
+            'UPDATE identity_clusters SET is_banned = 1, ban_reason = ?, updated_at = updated_at + 100 WHERE person_id = ?',
+          )
+          .bind('concurrent ban', 'person-unban-guard')
+          .run();
+        return realDb.batch(statements);
+      },
+      exec: (sql: string) => realDb.exec(sql),
+      dump: () => realDb.dump(),
+    } as unknown as D1Database;
+
+    await expect(unbanCluster(racingDb, 'person-unban-guard')).rejects.toThrow(
+      'optimistic lock retries exhausted',
+    );
+
+    expect(conflicts).toBe(5);
+    const rows = await realDb
+      .prepare(
+        'SELECT person_id, is_banned, ban_reason FROM identity_clusters ORDER BY person_id',
+      )
+      .all<{
+        person_id: string;
+        is_banned: number;
+        ban_reason: string | null;
+      }>();
+    expect(rows.results).toEqual([
+      {
+        person_id: 'person-unban-guard',
+        is_banned: 1,
+        ban_reason: 'concurrent ban',
+      },
+      {
+        person_id: 'person-unban-guard-child',
+        is_banned: 1,
+        ban_reason: 'stale',
+      },
+    ]);
+  });
+
   it('returns no root for getClusterMembers on an unknown person', async () => {
     const env = await makeTestEnv();
     await expect(getClusterMembers(env.DB, 'person-unknown')).resolves.toEqual({
