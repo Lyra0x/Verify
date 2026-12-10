@@ -54,6 +54,17 @@ function normalizeHashValue(value: unknown): string {
  * `deviceMemory`, and the high-precision hashes.
  */
 export async function computeStableHwHash(hw: StableHardwareLayer): Promise<string> {
+  // Refuse to hash an incomplete profile: an empty/zeroed hardware layer is not
+  // evidence, and hashing it would make every such session look identical.
+  const hasValidScreen =
+    Number.isFinite(hw.screenWidth) &&
+    hw.screenWidth > 0 &&
+    Number.isFinite(hw.screenHeight) &&
+    hw.screenHeight > 0;
+  if (!hasValidScreen || normalizeHashValue(hw.gpuRenderer) === '') {
+    return '';
+  }
+
   const fields: Array<[string, unknown]> = [
     ['gpuVendor', hw.gpuVendor],
     ['gpuRenderer', hw.gpuRenderer],
@@ -120,6 +131,19 @@ export function detectAntiFpBrowser(
     signals.push('prototype_tampered');
   }
 
+  // Missing high-precision surfaces are an anti-FP signal by themselves: a
+  // standard browser always produces them, so their absence (often paired with
+  // `antiFp: false`) means the payload was stripped or spoofed.
+  if (highPrecision.canvasHash1 === '') {
+    signals.push('missing_canvas_fp');
+  }
+  if (highPrecision.audioHash1 === '') {
+    signals.push('missing_audio_fp');
+  }
+  if (highPrecision.webglRenderHash === '') {
+    signals.push('missing_webgl_fp');
+  }
+
   for (const rawSignal of antiFp.tamperSignals) {
     const signal = rawSignal.trim();
     if (signal === '') continue;
@@ -151,9 +175,10 @@ function primaryLanguage(language: string): string {
 }
 
 /** Ratio of the smaller value to the larger one, in [0, 1]. */
-function numericRatio(a: number, b: number): number {
+export function numericRatio(a: number, b: number): number {
+  // A missing/zero dimension is unknown, not identical: 0/0 must not score 1.
   if (!Number.isFinite(a) || !Number.isFinite(b) || a <= 0 || b <= 0) {
-    return a === b ? 1 : 0;
+    return 0;
   }
   return Math.min(a, b) / Math.max(a, b);
 }
@@ -213,8 +238,20 @@ export function computeStableHwSimilarity(a: StableHardwareLayer, b: StableHardw
 
     // Display.
     [0.1, screenSimilarity(a, b)],
-    [0.05, a.devicePixelRatio === b.devicePixelRatio ? 1 : 0],
-    [0.05, a.colorDepth === b.colorDepth ? 1 : 0],
+    [
+      0.05,
+      Number.isFinite(a.devicePixelRatio) &&
+      a.devicePixelRatio > 0 &&
+      a.devicePixelRatio === b.devicePixelRatio
+        ? 1
+        : 0,
+    ],
+    [
+      0.05,
+      Number.isFinite(a.colorDepth) && a.colorDepth > 0 && a.colorDepth === b.colorDepth
+        ? 1
+        : 0,
+    ],
 
     [0.1, exact(normalizeText(a.timezone), normalizeText(b.timezone))],
 
@@ -463,37 +500,84 @@ export async function runPhase4Scoring(
   );
   const webglHash = payload.highPrecision.webglRenderHash;
 
-  const candidates = await env.DB.prepare(
-    `SELECT *
-       FROM fingerprint_records
-      WHERE discord_id != ?
-        AND (
-          ip = ?
-          OR (ip_prefix24 = ? AND asn IS NOT NULL AND asn = ?)
-          OR stable_hw_hash = ?
-          OR canvas_hash IN (?, ?)
-          OR audio_hash IN (?, ?)
-          OR webgl_hash = ?
-        )
-      ORDER BY created_at DESC
-      LIMIT ?`,
-  )
-    .bind(
-      session.user.id,
-      ip,
-      ipPrefix24,
-      asn,
-      stableHwHash,
-      payload.highPrecision.canvasHash1,
-      payload.highPrecision.canvasHash2,
-      payload.highPrecision.audioHash1,
-      payload.highPrecision.audioHash2,
-      webglHash,
-      CANDIDATE_LIMIT,
-    )
-    .all<FingerprintRecordRow>();
+  // Two independent candidate queries, merged afterwards:
+  //
+  // 1. High-specificity evidence (IP / hardware hash / high-precision FP).
+  // 2. Subnet + ASN neighbours.
+  //
+  // Running them separately prevents a busy `/24 + asn` (mobile CGNAT) from
+  // filling `CANDIDATE_LIMIT` with neighbours and evicting an exact IP / FP
+  // match before it is ever scored.
+  const specificConditions: string[] = ['ip = ?'];
+  const specificBinds: unknown[] = [ip];
 
-  const rows = candidates.results ?? [];
+  if (stableHwHash !== '') {
+    specificConditions.push('stable_hw_hash = ?');
+    specificBinds.push(stableHwHash);
+  }
+  if (canvasHashes.size > 0) {
+    const hashes = [...canvasHashes];
+    specificConditions.push(
+      `canvas_hash IN (${hashes.map(() => '?').join(', ')})`,
+    );
+    specificBinds.push(...hashes);
+  }
+  if (audioHashes.size > 0) {
+    const hashes = [...audioHashes];
+    specificConditions.push(
+      `audio_hash IN (${hashes.map(() => '?').join(', ')})`,
+    );
+    specificBinds.push(...hashes);
+  }
+  if (webglHash !== '') {
+    specificConditions.push('webgl_hash = ?');
+    specificBinds.push(webglHash);
+  }
+
+  const candidateQueries: Array<
+    Promise<{ results?: FingerprintRecordRow[] }>
+  > = [
+    env.DB.prepare(
+      `SELECT *
+         FROM fingerprint_records
+        WHERE discord_id != ?
+          AND (${specificConditions.join(' OR ')})
+        ORDER BY created_at DESC
+        LIMIT ?`,
+    )
+      .bind(session.user.id, ...specificBinds, CANDIDATE_LIMIT)
+      .all<FingerprintRecordRow>(),
+  ];
+
+  if (ipPrefix24 !== '' && asn !== null) {
+    candidateQueries.push(
+      env.DB.prepare(
+        `SELECT *
+           FROM fingerprint_records
+          WHERE discord_id != ?
+            AND ip_prefix24 = ?
+            AND asn IS NOT NULL
+            AND asn = ?
+          ORDER BY created_at DESC
+          LIMIT ?`,
+      )
+        .bind(session.user.id, ipPrefix24, asn, CANDIDATE_LIMIT)
+        .all<FingerprintRecordRow>(),
+    );
+  }
+
+  const candidateResults = await Promise.all(candidateQueries);
+
+  const seenRowIds = new Set<number>();
+  const rows: FingerprintRecordRow[] = [];
+  for (const result of candidateResults) {
+    for (const row of result.results ?? []) {
+      if (seenRowIds.has(row.id)) continue;
+      seenRowIds.add(row.id);
+      rows.push(row);
+    }
+  }
+
   const evidenceByPerson = new Map<string, PersonEvidence>();
 
   for (const row of rows) {
@@ -507,7 +591,7 @@ export async function runPhase4Scoring(
       person.prefixAsn = true;
     }
 
-    if (row.stable_hw_hash === stableHwHash) {
+    if (stableHwHash !== '' && row.stable_hw_hash === stableHwHash) {
       person.hwExact = true;
     } else {
       const historicalHw = parseStableHardwareJson(row.stable_hw_json);
@@ -537,6 +621,21 @@ export async function runPhase4Scoring(
       signal: 'anti_fp_base_risk',
       points: 20,
       detail: `anti-fingerprinting browser detected: ${antiFpSignals.join(', ')}`,
+    });
+  }
+
+  if (
+    payload.highPrecision.canvasHash1 === '' &&
+    payload.highPrecision.audioHash1 === '' &&
+    payload.highPrecision.webglRenderHash === ''
+  ) {
+    // Sending an entirely empty high-precision payload with `antiFp: false` is a
+    // spoofing attempt, not a clean browser: stack a second penalty so it lands
+    // in the retry band instead of being approved.
+    breakdown.push({
+      signal: 'empty_fp_payload',
+      points: 20,
+      detail: 'all high-precision fingerprint hashes are empty',
     });
   }
 

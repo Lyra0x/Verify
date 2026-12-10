@@ -145,6 +145,100 @@ describe('identity clusters (union-find)', () => {
     await expect(unbanCluster(env.DB, 'person-unknown')).resolves.toBeUndefined();
   });
 
+  it('clears is_banned on descendant nodes too when unbanning', async () => {
+    const env = await makeTestEnv();
+    await seedCluster(env, 'person-tree-root');
+    await seedCluster(env, 'person-tree-child', { banned: true, reason: 'stale' });
+    await seedCluster(env, 'person-tree-grandchild', { banned: true, reason: 'stale' });
+    await env.DB.prepare('UPDATE identity_clusters SET parent_id = ? WHERE person_id = ?')
+      .bind('person-tree-root', 'person-tree-child')
+      .run();
+    await env.DB.prepare('UPDATE identity_clusters SET parent_id = ? WHERE person_id = ?')
+      .bind('person-tree-root', 'person-tree-grandchild')
+      .run();
+    await banCluster(env.DB, 'person-tree-root', 'raid');
+
+    // Unban through a descendant; every node must end up unbanned.
+    await unbanCluster(env.DB, 'person-tree-grandchild');
+
+    const rows = await env.DB.prepare(
+      'SELECT person_id, is_banned, ban_reason FROM identity_clusters ORDER BY person_id',
+    ).all<{ person_id: string; is_banned: number; ban_reason: string | null }>();
+    expect(rows.results).toEqual([
+      { person_id: 'person-tree-child', is_banned: 0, ban_reason: null },
+      { person_id: 'person-tree-grandchild', is_banned: 0, ban_reason: null },
+      { person_id: 'person-tree-root', is_banned: 0, ban_reason: null },
+    ]);
+  });
+
+  it('repoints fingerprint_records.person_id when clusters are unioned', async () => {
+    const env = await makeTestEnv();
+    await seedUser(env, { discordId: 'discord-fp-a', personId: 'person-fp-a' });
+    await seedUser(env, { discordId: 'discord-fp-b', personId: 'person-fp-b' });
+    await seedFingerprint(env, {
+      discordId: 'discord-fp-b',
+      personId: 'person-fp-b',
+    });
+
+    const merged = await unionClusters(
+      env.DB,
+      'person-fp-a',
+      'person-fp-b',
+      'Deterministic alt detection: device_token',
+    );
+    expect(merged.person_id).toBe('person-fp-a');
+
+    const rows = await env.DB.prepare(
+      'SELECT person_id FROM fingerprint_records',
+    ).all<{ person_id: string }>();
+    expect(rows.results).toEqual([{ person_id: 'person-fp-a' }]);
+  });
+
+  it('retries unionClusters when a concurrent writer bumps updated_at', async () => {
+    const env = await makeTestEnv();
+    await seedUser(env, { discordId: 'discord-lock-a', personId: 'person-lock-a' });
+    await seedUser(env, { discordId: 'discord-lock-b', personId: 'person-lock-b' });
+
+    const realDb = env.DB;
+    let interferences = 0;
+    const racingDb = {
+      prepare: (sql: string) => realDb.prepare(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        if (interferences === 0) {
+          interferences++;
+          // Simulate another writer mutating the rows after we read them.
+          await realDb
+            .prepare('UPDATE identity_clusters SET updated_at = updated_at + 100')
+            .run();
+        }
+        return realDb.batch(statements);
+      },
+      exec: (sql: string) => realDb.exec(sql),
+      dump: () => realDb.dump(),
+    } as unknown as D1Database;
+
+    const merged = await unionClusters(
+      racingDb,
+      'person-lock-a',
+      'person-lock-b',
+      'race',
+    );
+
+    expect(interferences).toBe(1);
+    expect(merged.person_id).toBe('person-lock-a');
+    expect(merged.is_banned).toBe(1);
+
+    const rows = await realDb
+      .prepare(
+        'SELECT person_id, parent_id, is_banned FROM identity_clusters ORDER BY person_id',
+      )
+      .all<{ person_id: string; parent_id: string; is_banned: number }>();
+    expect(rows.results).toEqual([
+      { person_id: 'person-lock-a', parent_id: 'person-lock-a', is_banned: 1 },
+      { person_id: 'person-lock-b', parent_id: 'person-lock-a', is_banned: 1 },
+    ]);
+  });
+
   it('returns no root for getClusterMembers on an unknown person', async () => {
     const env = await makeTestEnv();
     await expect(getClusterMembers(env.DB, 'person-unknown')).resolves.toEqual({
@@ -359,7 +453,7 @@ describe('phase 2 deterministic alt detection', () => {
     expect(result.matchedDiscordIds).toEqual(['prior-oauth']);
   });
 
-  it('detects an exact IP plus high-precision fingerprint match', async () => {
+  it('bans on two high-precision layers with an exact IP but not on one layer alone', async () => {
     const env = await prepare({
       discordId: 'prior-fp',
       personId: 'person-fp',
@@ -369,25 +463,35 @@ describe('phase 2 deterministic alt detection', () => {
       personId: 'person-fp',
       ip: '198.51.100.20',
       canvasHash: 'shared-canvas',
+      audioHash: 'shared-audio',
     });
 
     const session = makeSession({
       user: { id: 'current-fp', email: 'fp@outlook.com' },
       connections: [],
     });
-    const payload = makePayload({
-      highPrecision: { canvasHash1: 'shared-canvas' },
-    });
 
-    const result = await runPhase2AltCheck(env, {
+    // A single layer (webgl / canvas / audio) can collide on shared Wi-Fi or
+    // CGNAT, so it must not trigger a deterministic Phase 2 ban.
+    const singleLayer = await runPhase2AltCheck(env, {
       session,
       ip: '198.51.100.20',
-      payload,
+      payload: makePayload({ highPrecision: { canvasHash1: 'shared-canvas' } }),
+    });
+    expect(singleLayer.isDeterministicAlt).toBe(false);
+
+    // Two distinct layers matching the same IP are a hard link.
+    const twoLayers = await runPhase2AltCheck(env, {
+      session,
+      ip: '198.51.100.20',
+      payload: makePayload({
+        highPrecision: { canvasHash1: 'shared-canvas', audioHash1: 'shared-audio' },
+      }),
     });
 
-    expect(result.isDeterministicAlt).toBe(true);
-    expect(result.matchType).toBe('ip_and_high_fp');
-    expect(result.matchedDiscordIds).toEqual(['prior-fp']);
+    expect(twoLayers.isDeterministicAlt).toBe(true);
+    expect(twoLayers.matchType).toBe('ip_and_high_fp');
+    expect(twoLayers.matchedDiscordIds).toEqual(['prior-fp']);
   });
 
   it('passes when nothing matches', async () => {
@@ -654,6 +758,35 @@ describe('phase 3 VPN / proxy detection', () => {
     expect(result.asn).toBe('AS16276');
   });
 
+  it('blocks ipinfo anonymous.is_anonymous and top-level is_bogon flags', async () => {
+    const { kv } = createTestKv();
+
+    const anonymousFetcher = (async () =>
+      jsonResponse({
+        anonymous: { is_anonymous: true },
+        as: { asn: 64502, type: 'isp' },
+      })) as unknown as typeof fetch;
+    const anonymous = await checkIpInfoUnlimited(
+      '203.0.113.31',
+      kv,
+      'https://ipinfo.test',
+      anonymousFetcher,
+    );
+    expect(anonymous.ok).toBe(true);
+    expect(anonymous.detected).toBe(true);
+
+    const bogonFetcher = (async () =>
+      jsonResponse({ is_bogon: true })) as unknown as typeof fetch;
+    const bogon = await checkIpInfoUnlimited(
+      '203.0.113.32',
+      kv,
+      'https://ipinfo.test',
+      bogonFetcher,
+    );
+    expect(bogon.ok).toBe(true);
+    expect(bogon.detected).toBe(true);
+  });
+
   it('runs sources in parallel and survives one timing out when VPNGATE_ENABLED is true', async () => {
     const env = makeEnv({ ...(await makeTestEnv()), VPNGATE_ENABLED: 'true' });
     const fetcher = createMockFetch({
@@ -703,5 +836,19 @@ describe('phase 3 VPN / proxy detection', () => {
     expect(result.asn).toBe('AS15169');
     expect(result.sources).toHaveLength(2);
     expect(result.sources.every((source) => source.ok)).toBe(true);
+  });
+
+  it('fails closed (blocked) when every VPN source errors', async () => {
+    const env = await makeTestEnv();
+    const failingFetcher = (async () =>
+      new Response('upstream unavailable', { status: 503 })) as unknown as typeof fetch;
+
+    const result = await runPhase3VpnCheck(env, '203.0.113.14', failingFetcher);
+
+    expect(result.sources.every((source) => !source.ok)).toBe(true);
+    expect(result.blocked).toBe(true);
+    expect(result.reasons).toEqual([
+      'All VPN/proxy verification sources failed (fail-closed).',
+    ]);
   });
 });

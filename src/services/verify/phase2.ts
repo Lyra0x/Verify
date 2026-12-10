@@ -211,6 +211,11 @@ export async function runPhase2AltCheck(
   // ---------------------------------------------------------------------------
   // 4. Exact IP + high-precision fingerprint match
   // ---------------------------------------------------------------------------
+  // A single high-precision layer (e.g. WebGL) can collide across devices on
+  // shared Wi-Fi / CGNAT, so one layer is only weak evidence left to Phase 4.
+  // A Phase 2 hard link (and permanent ban) requires at least two distinct
+  // layers to agree on the same IP.
+  const MIN_IP_HIGH_FP_LAYERS = 2;
   const highPrecision = payload.highPrecision;
   const canvasHash = highPrecision?.canvasHash1 ?? '';
   const audioHash = highPrecision?.audioHash1 ?? '';
@@ -254,6 +259,8 @@ export async function runPhase2AltCheck(
       if (webglHash && row.webgl_hash === webglHash) {
         matchedLayers.push('webgl');
       }
+
+      if (matchedLayers.length < MIN_IP_HIGH_FP_LAYERS) continue;
 
       addMatch(
         'ip_and_high_fp',

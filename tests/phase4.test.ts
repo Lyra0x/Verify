@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Env } from '../src/types/env';
 import type { StableHardwareLayer } from '../src/types/domain';
-import { computeStableHwHash, runPhase4Scoring } from '../src/services/verify/phase4';
+import { computeStableHwHash, computeStableHwSimilarity, numericRatio, runPhase4Scoring } from '../src/services/verify/phase4';
 import {
   createTestDatabase,
   makeEnv,
@@ -328,5 +328,144 @@ describe('phase 4 risk scoring', () => {
     expect(result.strongestPersonId).toBe('person-heavy');
     expect(result.matchedDiscordIds).toEqual(['prior-heavy']);
     expect(result.breakdown.find((item) => item.signal === 'stable_hw_match')?.points).toBe(40);
+  });
+
+  it('never treats missing or zero numeric dimensions as matching', () => {
+    expect(numericRatio(0, 0)).toBe(0);
+    expect(numericRatio(0, 1920)).toBe(0);
+    expect(numericRatio(1920, 0)).toBe(0);
+    expect(numericRatio(100, 200)).toBe(0.5);
+
+    // Both zero-valued display components are unknown, so they must not add
+    // their 0.05 + 0.05 weights: 1.0 - 0.1 = 0.9.
+    const zeroed = makeStableHardware({ devicePixelRatio: 0, colorDepth: 0 });
+    expect(computeStableHwSimilarity(zeroed, zeroed)).toBeCloseTo(0.9, 10);
+
+    // A zero against a real value is also unknown.
+    const real = makeStableHardware();
+    const zeroDpr = makeStableHardware({ devicePixelRatio: 0 });
+    expect(computeStableHwSimilarity(zeroDpr, real)).toBeCloseTo(0.95, 10);
+  });
+
+  it('refuses to hash an incomplete hardware profile', async () => {
+    expect(
+      await computeStableHwHash(
+        makeStableHardware({ gpuRenderer: '', screenWidth: 0 }),
+      ),
+    ).toBe('');
+    expect(await computeStableHwHash(makeStableHardware({ screenHeight: 0 }))).toBe('');
+    expect(await computeStableHwHash(makeStableHardware())).toHaveLength(64);
+  });
+
+  it('does not score a stable hardware match for empty hardware hashes', async () => {
+    const env = await makeTestEnv();
+    const emptyHardware: Partial<StableHardwareLayer> = {
+      gpuRenderer: '',
+      screenWidth: 0,
+      screenHeight: 0,
+    };
+    await seedUser(env, { discordId: 'prior-empty-hw', personId: 'person-empty-hw' });
+    await seedFingerprint(env, {
+      discordId: 'prior-empty-hw',
+      personId: 'person-empty-hw',
+      ip: '198.51.100.90',
+      stableHwHash: '',
+      stableHardware: emptyHardware,
+    });
+
+    const result = await runPhase4Scoring(env, {
+      session: makeSession(),
+      ip: '198.51.100.90',
+      asn: null,
+      isMobile: false,
+      payload: makePayload({ stableHardware: emptyHardware }),
+    });
+
+    expect(result.stableHwHash).toBe('');
+    expect(
+      result.breakdown.find((item) => item.signal === 'stable_hw_match'),
+    ).toBeUndefined();
+    expect(
+      result.breakdown.find((item) => item.signal === 'exact_ip_match')?.points,
+    ).toBe(25);
+    // Only the exact IP contributes: no +28 (or +40) hardware points.
+    expect(result.score).toBe(25);
+  });
+
+  it('penalizes an all-empty high-precision payload even with antiFp: false', async () => {
+    const env = await makeTestEnv();
+    const result = await runPhase4Scoring(env, {
+      session: makeSession(),
+      ip: '203.0.113.210',
+      asn: null,
+      isMobile: false,
+      payload: makePayload({
+        highPrecision: {
+          canvasHash1: '',
+          canvasHash2: '',
+          audioHash1: '',
+          audioHash2: '',
+          webglRenderHash: '',
+        },
+      }),
+    });
+
+    expect(result.antiFpDetected).toBe(true);
+    const baseRisk = result.breakdown.find(
+      (item) => item.signal === 'anti_fp_base_risk',
+    );
+    expect(baseRisk?.points).toBe(20);
+    expect(baseRisk?.detail).toContain('missing_canvas_fp');
+    expect(baseRisk?.detail).toContain('missing_audio_fp');
+    expect(baseRisk?.detail).toContain('missing_webgl_fp');
+    expect(
+      result.breakdown.find((item) => item.signal === 'empty_fp_payload')?.points,
+    ).toBe(20);
+    expect(result.score).toBe(40);
+    expect(result.decision).toBe('retry_standard_browser');
+  });
+
+  it('keeps an exact IP candidate even when 55 newer subnet neighbours exist', async () => {
+    const env = await makeTestEnv();
+    const base = Date.now();
+    await seedUser(env, { discordId: 'discord-exact', personId: 'person-exact' });
+    await seedFingerprint(env, {
+      discordId: 'discord-exact',
+      personId: 'person-exact',
+      ip: '198.51.100.5',
+      ipPrefix24: '198.51.100.0/24',
+      asn: 'AS64500',
+      stableHardware: OTHER_HARDWARE,
+      createdAt: base,
+    });
+
+    await seedUser(env, {
+      discordId: 'discord-neighbour',
+      personId: 'person-neighbour',
+    });
+    for (let index = 0; index < 55; index++) {
+      await seedFingerprint(env, {
+        discordId: 'discord-neighbour',
+        personId: 'person-neighbour',
+        ip: `198.51.100.${100 + index}`,
+        ipPrefix24: '198.51.100.0/24',
+        asn: 'AS64500',
+        stableHardware: OTHER_HARDWARE,
+        createdAt: base + 1_000 + index,
+      });
+    }
+
+    const result = await runPhase4Scoring(env, {
+      session: makeSession(),
+      ip: '198.51.100.5',
+      asn: 'AS64500',
+      isMobile: false,
+      payload: makePayload(),
+    });
+
+    expect(result.matchedPersonIds).toContain('person-exact');
+    expect(
+      result.breakdown.find((item) => item.signal === 'exact_ip_match')?.points,
+    ).toBe(25);
   });
 });

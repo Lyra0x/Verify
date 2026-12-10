@@ -69,6 +69,7 @@ interface IpInfoResponse {
   carrier?: { is_mobile?: boolean } | null;
   error?: unknown;
   bogon?: boolean;
+  is_bogon?: boolean;
 }
 
 function emptySource(source: VpnSourceResult['source']): VpnSourceResult {
@@ -412,12 +413,16 @@ export async function checkIpInfoUnlimited(
       data.as?.type === 'hosting' ||
       data.company?.type === 'hosting';
     const isMobile = data.carrier?.is_mobile === true;
+    // ipinfo-unlimited exposes both an explicit anonymity flag and a bogon
+    // flag (reserved / non-routable address). Either one must block.
+    const isAnonymous = anonymous?.is_anonymous === true;
+    const isBogon = data.is_bogon === true || data.bogon === true;
     const asn = normalizeAsn(data.as?.asn);
 
     const result: VpnSourceResult = {
       source: 'ipinfo',
       ok: true,
-      detected: isVpn || isProxy || isTor || isHosting,
+      detected: isVpn || isProxy || isTor || isHosting || isAnonymous || isBogon,
       isVpn,
       isProxy,
       isTor,
@@ -465,6 +470,18 @@ export async function runPhase3VpnCheck(
       error: errorMessage(outcome.reason),
     };
   });
+
+  // Fail closed: if every source errored (timeout / 429 / 5xx), "no detection"
+  // is not evidence of a clean exit node. Refuse to approve an unverified IP.
+  if (sources.length === 0 || sources.every((source) => !source.ok)) {
+    return {
+      blocked: true,
+      reasons: ['All VPN/proxy verification sources failed (fail-closed).'],
+      isMobile: false,
+      asn: null,
+      sources,
+    };
+  }
 
   const reasons: string[] = [];
 
