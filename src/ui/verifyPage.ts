@@ -478,66 +478,83 @@ export function renderVerifyPage(params: RenderVerifyPageParams): string {
   }
 
   async function persistDeviceToken(token) {
-    try {
-      window.localStorage.setItem('verify_device_token', token);
-    } catch (error) {
-      /* storage may be blocked */
-    }
-
-    await new Promise(function (resolve) {
+    var localStorageWrite = Promise.resolve().then(function () {
       try {
-        if (!window.indexedDB) {
-          resolve();
-          return;
-        }
-        var request = window.indexedDB.open('verify_db', 1);
-        request.onupgradeneeded = function () {
-          var db = request.result;
-          if (!db.objectStoreNames.contains('tokens')) {
-            db.createObjectStore('tokens');
-          }
-        };
-        request.onerror = function () {
-          resolve();
-        };
-        request.onsuccess = function () {
-          var db = request.result;
-          try {
-            var tx = db.transaction('tokens', 'readwrite');
-            tx.objectStore('tokens').put(token, 'device_token');
-            tx.oncomplete = function () {
-              try { db.close(); } catch (closeError) {}
-              resolve();
-            };
-            tx.onerror = function () {
-              try { db.close(); } catch (closeError) {}
-              resolve();
-            };
-            tx.onabort = function () {
-              try { db.close(); } catch (closeError) {}
-              resolve();
-            };
-          } catch (error) {
-            try { db.close(); } catch (closeError) {}
-            resolve();
-          }
-        };
+        window.localStorage.setItem('verify_device_token', token);
       } catch (error) {
-        resolve();
+        /* storage may be blocked */
       }
+      return null;
     });
 
-    try {
-      if (typeof window.caches !== 'undefined') {
-        var cache = await window.caches.open('verify-device-cache');
-        await cache.put(
-          '/device-token',
-          new Response(token, { headers: { 'Content-Type': 'text/plain; charset=utf-8' } })
-        );
-      }
-    } catch (error) {
-      /* cache API may be blocked */
-    }
+    var indexedDbWrite = withTimeout(
+      new Promise(function (resolve) {
+        try {
+          if (!window.indexedDB) {
+            resolve(false);
+            return;
+          }
+          var request = window.indexedDB.open('verify_db', 1);
+          request.onupgradeneeded = function () {
+            var db = request.result;
+            if (!db.objectStoreNames.contains('tokens')) {
+              db.createObjectStore('tokens');
+            }
+          };
+          request.onerror = function () {
+            resolve(false);
+          };
+          request.onsuccess = function () {
+            var db = request.result;
+            try {
+              var tx = db.transaction('tokens', 'readwrite');
+              tx.objectStore('tokens').put(token, 'device_token');
+              tx.oncomplete = function () {
+                try { db.close(); } catch (closeError) {}
+                resolve(true);
+              };
+              tx.onerror = function () {
+                try { db.close(); } catch (closeError) {}
+                resolve(false);
+              };
+              tx.onabort = function () {
+                try { db.close(); } catch (closeError) {}
+                resolve(false);
+              };
+            } catch (error) {
+              try { db.close(); } catch (closeError) {}
+              resolve(false);
+            }
+          };
+        } catch (error) {
+          resolve(false);
+        }
+      }),
+      1500,
+      null
+    );
+
+    var cacheWrite = withTimeout(
+      (async function () {
+        try {
+          if (typeof window.caches !== 'undefined') {
+            var cache = await window.caches.open('verify-device-cache');
+            await cache.put(
+              '/device-token',
+              new Response(token, { headers: { 'Content-Type': 'text/plain; charset=utf-8' } })
+            );
+            return true;
+          }
+        } catch (error) {
+          /* cache API may be blocked */
+        }
+        return null;
+      })(),
+      1500,
+      null
+    );
+
+    await Promise.all([localStorageWrite, indexedDbWrite, cacheWrite]);
   }
 
   /* --------------------------------------------------------------------- */
@@ -815,12 +832,8 @@ export function renderVerifyPage(params: RenderVerifyPageParams): string {
 
         var buffer = await ctx.startRendering();
         var data = buffer.getChannelData(0);
-        var quantized = new Uint8Array(data.length);
-        for (var i = 0; i < data.length; i++) {
-          var value = Math.round((data[i] + 1) * 127.5);
-          quantized[i] = value < 0 ? 0 : value > 255 ? 255 : value;
-        }
-        return await sha256HexBytes(quantized);
+        var rawBytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        return await sha256HexBytes(rawBytes);
       };
 
       return await withTimeout(render(), 2500, '');
@@ -839,15 +852,26 @@ export function renderVerifyPage(params: RenderVerifyPageParams): string {
 
       var vertexSource = [
         'attribute vec2 position;',
+        'attribute vec4 color;',
+        'varying vec4 vColor;',
+        'varying vec2 vPosition;',
         'void main() {',
+        '  vColor = color;',
+        '  vPosition = position;',
         '  gl_Position = vec4(position, 0.0, 1.0);',
         '}'
       ].join('\\n');
 
       var fragmentSource = [
         'precision mediump float;',
+        'varying vec4 vColor;',
+        'varying vec2 vPosition;',
         'void main() {',
-        '  gl_FragColor = vec4(0.137, 0.512, 0.847, 1.0);',
+        '  float wave = sin(vPosition.x * 12.9898 + vPosition.y * 78.233) * 0.5 + 0.5;',
+        '  float rings = fract(length(vPosition) * 23.140692);',
+        '  vec3 base = vColor.rgb * (0.55 + 0.45 * wave);',
+        '  vec3 accent = vec3(rings, wave, 1.0 - rings);',
+        '  gl_FragColor = vec4(mix(base, accent, 0.28), vColor.a);',
         '}'
       ].join('\\n');
 
@@ -875,22 +899,63 @@ export function renderVerifyPage(params: RenderVerifyPageParams): string {
       }
       gl.useProgram(program);
 
-      var buffer = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-      gl.bufferData(
-        gl.ARRAY_BUFFER,
-        new Float32Array([-1, -1, 1, -1, 0, 1]),
-        gl.STATIC_DRAW
-      );
+      var triangleSeeds = [
+        [-0.92, -0.88, 0.94, -0.71, -0.12, 0.97],
+        [0.21, -0.95, 0.88, 0.34, -0.44, 0.62],
+        [-0.85, 0.12, -0.18, -0.52, 0.47, 0.05],
+        [-0.6, 0.77, 0.71, 0.91, 0.02, -0.15],
+        [-0.35, -0.42, 0.58, -0.11, 0.12, 0.44],
+        [0.06, 0.31, 0.93, -0.86, -0.66, -0.14]
+      ];
+      var triangleTints = [
+        [0.94, 0.29, 0.35, 0.62],
+        [0.22, 0.72, 0.51, 0.58],
+        [0.29, 0.42, 0.95, 0.66],
+        [0.85, 0.68, 0.16, 0.55],
+        [0.55, 0.25, 0.88, 0.61],
+        [0.13, 0.81, 0.87, 0.57]
+      ];
 
-      var location = gl.getAttribLocation(program, 'position');
-      gl.enableVertexAttribArray(location);
-      gl.vertexAttribPointer(location, 2, gl.FLOAT, false, 0, 0);
+      var positions = [];
+      var colors = [];
+      for (var triangleIndex = 0; triangleIndex < triangleSeeds.length; triangleIndex++) {
+        var seed = triangleSeeds[triangleIndex];
+        var tint = triangleTints[triangleIndex];
+        positions.push(seed[0], seed[1], seed[2], seed[3], seed[4], seed[5]);
+        for (var vertexIndex = 0; vertexIndex < 3; vertexIndex++) {
+          var shift = 0.14 * (vertexIndex + 1);
+          colors.push(
+            Math.min(1, tint[0] + shift),
+            Math.min(1, tint[1] + shift * 0.6),
+            Math.min(1, tint[2] + shift * 0.3),
+            tint[3]
+          );
+        }
+      }
+      var vertexCount = positions.length / 2;
+
+      var positionBuffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(positions), gl.STATIC_DRAW);
+
+      var positionLocation = gl.getAttribLocation(program, 'position');
+      gl.enableVertexAttribArray(positionLocation);
+      gl.vertexAttribPointer(positionLocation, 2, gl.FLOAT, false, 0, 0);
+
+      var colorBuffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, colorBuffer);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(colors), gl.STATIC_DRAW);
+
+      var colorLocation = gl.getAttribLocation(program, 'color');
+      gl.enableVertexAttribArray(colorLocation);
+      gl.vertexAttribPointer(colorLocation, 4, gl.FLOAT, false, 0, 0);
 
       gl.viewport(0, 0, 128, 128);
       gl.clearColor(0.06, 0.07, 0.09, 1);
       gl.clear(gl.COLOR_BUFFER_BIT);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.drawArrays(gl.TRIANGLES, 0, vertexCount);
 
       var pixels = new Uint8Array(128 * 128 * 4);
       gl.readPixels(0, 0, 128, 128, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
@@ -970,25 +1035,93 @@ export function renderVerifyPage(params: RenderVerifyPageParams): string {
     var localStorageAvailable = false;
     try {
       window.localStorage.setItem('__verify_probe__', '1');
+      var localStorageReadBack = window.localStorage.getItem('__verify_probe__');
       window.localStorage.removeItem('__verify_probe__');
-      localStorageAvailable = true;
+      localStorageAvailable = localStorageReadBack === '1';
     } catch (error) {
       localStorageAvailable = false;
     }
 
-    var indexedDbAvailable = false;
-    try {
-      indexedDbAvailable = Boolean(window.indexedDB);
-    } catch (error) {
-      indexedDbAvailable = false;
-    }
+    var indexedDbAvailable = await withTimeout(
+      new Promise(function (resolve) {
+        try {
+          if (!window.indexedDB) {
+            resolve(false);
+            return;
+          }
+          var request = window.indexedDB.open('verify_db', 1);
+          request.onupgradeneeded = function () {
+            var db = request.result;
+            if (!db.objectStoreNames.contains('tokens')) {
+              db.createObjectStore('tokens');
+            }
+          };
+          request.onerror = function () {
+            resolve(false);
+          };
+          request.onsuccess = function () {
+            var db = request.result;
+            try {
+              var tx = db.transaction('tokens', 'readwrite');
+              var store = tx.objectStore('tokens');
+              store.put('1', '__verify_probe__');
+              var getRequest = store.get('__verify_probe__');
+              getRequest.onsuccess = function () {
+                var value = getRequest.result;
+                try { store.delete('__verify_probe__'); } catch (deleteError) {}
+                try { db.close(); } catch (closeError) {}
+                resolve(value === '1');
+              };
+              getRequest.onerror = function () {
+                try { db.close(); } catch (closeError) {}
+                resolve(false);
+              };
+              tx.onabort = function () {
+                try { db.close(); } catch (closeError) {}
+                resolve(false);
+              };
+            } catch (error) {
+              try { db.close(); } catch (closeError) {}
+              resolve(false);
+            }
+          };
+        } catch (error) {
+          resolve(false);
+        }
+      }),
+      1500,
+      false
+    );
 
-    var cacheApiAvailable = false;
-    try {
-      cacheApiAvailable = typeof window.caches !== 'undefined';
-    } catch (error) {
-      cacheApiAvailable = false;
-    }
+    var cacheApiAvailable = await withTimeout(
+      new Promise(function (resolve) {
+        try {
+          if (
+            typeof window.caches === 'undefined' ||
+            !window.caches ||
+            typeof window.caches.open !== 'function'
+          ) {
+            resolve(false);
+            return;
+          }
+          window.caches
+            .open('verify-device-cache')
+            .then(function (cache) {
+              return cache.match('/__verify_probe__');
+            })
+            .then(function () {
+              resolve(true);
+            })
+            .catch(function () {
+              resolve(false);
+            });
+        } catch (error) {
+          resolve(false);
+        }
+      }),
+      1500,
+      false
+    );
 
     var storageRestricted = !localStorageAvailable || !indexedDbAvailable || !cacheApiAvailable;
 
@@ -1040,7 +1173,6 @@ export function renderVerifyPage(params: RenderVerifyPageParams): string {
           };
           if (CONFIG.turnstileMode === 'invisible') {
             options.size = 'invisible';
-            options.execution = 'execute';
           }
           state.widgetId = window.turnstile.render(els.turnstile, options);
         } catch (error) {
@@ -1171,8 +1303,8 @@ export function renderVerifyPage(params: RenderVerifyPageParams): string {
     try {
       var collected = await Promise.all([
         readLocalStorageToken(),
-        readIndexedDbToken(),
-        readCacheApiToken(),
+        withTimeout(readIndexedDbToken(), 1500, null),
+        withTimeout(readCacheApiToken(), 1500, null),
         collectStableHardware(),
         collectHighPrecision()
       ]);
